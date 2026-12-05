@@ -1,0 +1,67 @@
+# Panels
+
+A Far/Norton-Commander-style two-panel console file manager. One C# project (`net10.0`, nullable enabled, see `Panels.csproj`), all code in `Program.cs`. The code is commented in detail; this file holds only the rules and pitfalls that are easy to miss when reading it. Do not repeat here what the code or git history already shows.
+
+## Commands
+
+- Build: `dotnet build`. It must finish with 0 warnings and 0 errors.
+- Run: `dotnet run`. It starts a full-screen app that takes over the terminal (quit with F10), so it cannot be driven from a non-interactive shell. Never run it from the agent.
+- There are no tests and no lint or format configuration.
+
+## Verifying a change
+
+1. Run `dotnet build` and fix every warning and error.
+2. Re-read the rules below that touch the area you changed (threading for anything in `RunInBackground`, panel rules for anything that loads or lists).
+3. Ask the user to check the behaviour in a real terminal, and say plainly that the app was not run.
+
+## Terminal.Gui is v1
+
+- The UI uses Terminal.Gui 1.17.1, the v1 API. Most current docs and samples target v2, a breaking rewrite. Do not copy v2 code.
+- The v1 names in use: `Application.Top`, `StatusBar`/`StatusItem`, `Key.CtrlMask | Key.F3`, `ListView.Source`, `ListView.OpenSelectedItem`, `MessageBox.Query` (returns the button index, `-1` on Esc).
+- Write `Terminal.Gui.Attribute` in full. `Attribute` alone is ambiguous with `System.Attribute`.
+- v1 draws only the 16 console colours.
+
+## Adding a command
+
+- A command is a local function in the top-level statements plus a `StatusItem` in the `StatusBar`. The status bar is the only key-binding table.
+- Top-level statements must come before all type declarations (a C# rule), so new local functions go above `enum SortMode`.
+- Pass `Browsing` as the `StatusItem`'s `canExecute`, so the command is off while Edit mode is open. The editor has the focus then, and `Active()` is the panel that hosts it. Only Quit is exempt.
+- `StatusBar` swallows a key that matches any of its items, even a disabled one. That is why Edit mode swaps the whole bar for its own short one (Esc, F2 Save, F10) and `ExitEditMode` puts the old items back: otherwise Space, Del, Shift+Up or Ctrl+Left would never reach the editor.
+- Bind the Delete key as `Key.DeleteChar`. `Key.Delete` is code 127, which many terminals send for Backspace.
+- Keep the order of the status bar: plain keys first (they fit in 80 columns), then Shift/Alt commands (fit in about 120), then Ctrl shortcuts. A narrow terminal clips the bar on the right.
+- Capture `Active()` and `Passive()` before opening a dialog. They are derived from `right.HasFocus`, and a modal dialog takes the focus. Call `active.SetFocus()` when the command ends.
+- A hand-built `Dialog` adds its main view before its buttons, so that view gets the focus.
+
+## Panel rules
+
+- `Panel.Load` is the only place panel state changes. Navigation, `Reload`, `ChangeDir`, `GoTo` and `SetSort` all go through it.
+- `Load` reads the directory through `Panel.Read`, on a worker thread behind a modal "Reading" dialog. Do no file-system work in `Load` itself, and keep sorting there: it reads UI-thread state. `Load` returns `false` when it left the panel as it was (an error, or the user cancelled a slow read).
+- Use `Panel.Selected` and `Panel.Targets` to get entries, never `items[list.SelectedItem]`. Row 0 is the `..` row when the directory has a parent, and it must never be marked, copied, moved, renamed or deleted.
+- Assign a new data source to refresh a `ListView`. Only a fresh `Source` rebuilds the type-to-search index. It also resets the cursor and scroll position, so restore them (see `Refresh` in `Find`).
+- Row painting must not throw. `Panel.Row` catches metadata errors and shows `<ERR>`; keep new columns inside that `try`.
+- Measure names in screen columns with `Panel.Fit`, not in characters, so wide characters (CJK, emoji) do not shift the columns.
+
+## Threading rules
+
+- Copy, Move, Delete and Edit mode run on a worker thread through `RunInBackground`. The worker must not touch the UI. Anything it needs from the user goes through `OnUi`.
+- The worker calls `Step` for each entry or chunk it handles. That is where Cancel takes effect and the progress dialog gets its text. The one exception: on Windows a file is copied through `Native.CopyOrMove`, which also checks Cancel inside a large file. Do not replace it with `File.Copy`.
+- Do not reload the panels while the worker is running. Marks are removed on the UI thread after it finishes.
+- In `Find`, the search thread only appends to `found` under `lock (found)`. Everything else there is UI-thread only.
+- `Panel.Busy` is true while `RunInBackground` runs. Code that can fire meanwhile (a finished folder count) must not reload a panel then.
+- `Panel.dirSizes` is UI-thread only. It is replaced, not cleared, when the directory changes, so a late count lands in the discarded dictionary.
+- `Application.RequestStop` closes whatever dialog is on top, even when given another one. A timer that closes its own dialog must first check `Application.Current == dialog` (see `Panel.Read`).
+
+## Decisions to keep
+
+- Delete (Del) sends entries to the Recycle Bin and its confirmation opens on "No". Do not add permanent deletion. Outside Windows, `Trash` runs the desktop's tool (`gio trash` or `trash-put` on Linux, Finder on macOS) and fails when there is none.
+- A folder count (Space) leaves out subfolders it cannot read and shows the total as a lower bound, like `>1.2G`. Do not show such a total as exact.
+- `Transfer` checks "destination inside source" by real path (`RealPath`) and, on Windows, by file identity (`Holds`) as well as by text, and picks rename or entry-by-entry move by volume (`Volume`), not by path root.
+- `Remove` calls `SHFileOperation` directly and must keep `WantNukeWarning`. Without it the shell silently deletes for good whatever cannot be recycled (a network share, a drive without a bin, an entry larger than the bin).
+- Nothing is overwritten silently. Copy and Move ask through `ConfirmOverwrite`; New file uses `FileMode.CreateNew`; Rename fails if the name is taken.
+- F4 opens the selected file for editing over both panels (it takes the active panel's frame, widened to the full width, and hides the other); F2 saves. There is no separate read-only viewer. A save keeps the file's encoding, BOM and line ending, goes through a temp file beside it (`WriteViewed`), and asks first if the file changed on disk. Unsaved changes are asked about on Esc and F10.
+- A file that cannot be saved back intact opens view-only, with the reason in the title (`ViewedFile.ViewOnlyReason`): a preview cut at 1,000,000 characters, a binary file, text that is not valid UTF-8, a file that mixes CRLF and bare LF line endings, or text `TextView` does not give back unchanged. Do not loosen these checks.
+- `PathIn` validates every name the user types, so a path can never leave the panel's directory.
+- Folder walks (`DirSize`, `FindIn`) do not follow links or junctions. `Transfer` copies a link by content and refuses one that leads back into what is being copied.
+- A cancelled run ends quietly: `OperationCanceledException` shows no error box.
+- A file operation stops at the first error. Entries not fully processed stay marked.
+- Nothing watches the file system. Ctrl+R rereads both panels.

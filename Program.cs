@@ -1,0 +1,1877 @@
+﻿using Terminal.Gui;
+
+// Linux/macOS: the curses driver needs the native ncurses library, which some systems lack (the error
+// is "Error loading native library libncursesw.so.5"). Fall back to the managed NetDriver then.
+// Do not call Application.Shutdown here: it ends the half-made CursesDriver, whose native functions
+// never loaded, and crashes in Curses.flushinp. Init would do the same with a driver left in
+// Application.Driver, so drop it unended; curses never took over the terminal.
+try { Application.Init(); }
+catch (Exception e) when (!OperatingSystem.IsWindows() && e.Message.Contains("Curses failed"))
+{
+    Application.Driver = null;
+    Application.UseSystemConsole = true;
+    Application.Init();
+}
+CursesKeys.Fix();   // Ctrl/Alt + arrows on Linux and macOS; see the class
+var top = Application.Top;
+
+var left  = new Panel(Environment.CurrentDirectory)
+    { X = 0, Y = 0, Width = Dim.Percent(50), Height = Dim.Fill(1) };
+var right = new Panel(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile))
+    { X = Pos.Right(left), Y = 0, Width = Dim.Fill(), Height = Dim.Fill(1) };
+
+Panel Active()  => right.HasFocus ? right : left;
+Panel Passive() => right.HasFocus ? left : right;
+
+bool overwriteAll = false;   // "All" was chosen in the overwrite dialog; ForTargets resets it per command
+// Copy, Move and Delete run on a worker thread (see RunInBackground). `cancelled` is the Cancel button
+// of the command that is running; `working` is the entry in hand, written by the worker and shown in
+// the progress dialog.
+var cancelled = CancellationToken.None;
+string working = "";
+StatusBar? status = null;
+// The bar's own items, put aside while Edit mode shows its short bar. The swap is needed, not only
+// tidy: StatusBar swallows a key that matches any of its items, even a disabled one, so Space, Del,
+// Shift+Up or Ctrl+Left would never reach the editor.
+StatusItem[]? browseItems = null;
+ViewedFile? viewed = null;   // the file Edit mode is showing, with what a faithful save needs
+bool viewSaved = false;      // the file was saved from Edit mode: reread the panels when it closes
+
+// Copy, Move and Delete share this. They act on the entries marked in the active panel,
+// or on the one under the cursor when nothing is marked. `action` runs on the worker thread; it gets
+// the entry and its path in the other panel, and returns false if it did not process the entry in
+// full (something was skipped).
+// The run stops at the first error: entries fully done are unmarked, the rest stay marked.
+void ForTargets(string verb, bool toOtherPanel, Func<FileSystemInfo, string, bool> action)
+{
+    var active = Active();     // remember before the dialog steals focus
+    var passive = Passive();
+    var targets = active.Targets;
+    if (targets.Count == 0) return;
+
+    string what = targets.Count == 1 ? targets[0].Name : $"{targets.Count} marked items";
+    string to = passive.Dir;
+    if (toOtherPanel && to == "")
+    {
+        MessageBox.ErrorQuery("Error", "The other panel has no folder open.", "OK");
+        active.SetFocus();
+        return;
+    }
+    // Recycling is recoverable, but its confirmation opens on "No".
+    string bin = OperatingSystem.IsWindows() ? "Recycle Bin" : "Trash";
+    string question = toOtherPanel ? $"{verb} {what} to\n{to}?" : $"Move {what} to the {bin}?";
+    if (MessageBox.Query(verb, question, toOtherPanel ? 0 : 1, "Yes", "No") == 0)
+    {
+        overwriteAll = false;
+        var done = new List<FileSystemInfo>();   // filled by the worker, read once it has finished
+        var error = RunInBackground(verb, () =>
+        {
+            foreach (var t in targets)
+                if (action(t, System.IO.Path.Combine(to, t.Name))) done.Add(t);
+        });
+        done.ForEach(active.Unmark);
+        // Cancel, in the progress dialog or the overwrite dialog, ends the run quietly.
+        if (error != null && error is not OperationCanceledException) MessageBox.ErrorQuery("Error", error.Message, "OK");
+        active.Reload();
+        passive.Reload();
+    }
+    active.SetFocus();
+}
+
+// Runs `work` on a worker thread so the UI stays alive, and returns the exception that ended it (null
+// when it ran to the end). Work that takes longer than a moment gets a dialog that names the entry in
+// hand and has a Cancel button; the worker notices Cancel at its next Step.
+Exception? RunInBackground(string title, Action work)
+{
+    using var cancel = new CancellationTokenSource();
+    cancelled = cancel.Token;
+    working = "";
+    Exception? error = null;
+    Panel.Busy = true;   // a finished folder count must not reload the panels under the worker
+    try { return RunWorker(); } finally { Panel.Busy = false; }
+
+    Exception? RunWorker()
+    {
+        var task = Task.Run(() => { try { work(); } catch (Exception ex) { error = ex; } });
+        if (task.Wait(200)) return error;   // quick work: no dialog flashes up
+
+        var label = new Label("") { AutoSize = false, X = 1, Y = 1, Width = Dim.Fill(1), Height = 1 };
+        var button = new Button("Cancel");
+        button.Clicked += () => cancel.Cancel();
+        var dialog = new Dialog(title, 70, 7);
+        dialog.Add(label);
+        dialog.AddButton(button);
+
+        object timer = Application.MainLoop.AddTimeout(TimeSpan.FromMilliseconds(100), _ =>
+        {
+            if (task.IsCompleted)
+            {
+                // RequestStop closes whatever dialog is on top (an error box, say), so wait until it is this one.
+                if (Application.Current != dialog) return true;
+                Application.RequestStop(dialog);
+                return false;
+            }
+            string text = cancel.IsCancellationRequested ? "Cancelling..." : Volatile.Read(ref working);
+            int room = label.Frame.Width;
+            // Too long: cut from the left, so the file name at the end stays visible.
+            label.Text = room > 0 ? Panel.FitEnd(text, room) : text;
+            return true;
+        });
+        // Esc closes a dialog. While the work is still running that counts as Cancel, and the dialog comes
+        // back until the worker has stopped: the panels must not be reloaded under a running command.
+        do { Application.Run(dialog); cancel.Cancel(); } while (!task.IsCompleted);
+        Application.MainLoop.RemoveTimeout(timer);
+        return error;
+    }
+}
+
+// Called by the worker for every file and folder it handles: honours Cancel and names the entry in
+// the progress dialog.
+void Step(FileSystemInfo entry)
+{
+    cancelled.ThrowIfCancellationRequested();
+    Volatile.Write(ref working, entry.FullName);
+}
+
+// Runs `ask` on the UI thread and waits for its answer. For the worker thread, which must not touch
+// the UI itself.
+T OnUi<T>(Func<T> ask)
+{
+    var answer = new TaskCompletionSource<T>();
+    Application.MainLoop.Invoke(() =>
+    {
+        try { answer.SetResult(ask()); }
+        catch (Exception ex) { answer.SetException(ex); }
+    });
+    return answer.Task.GetAwaiter().GetResult();
+}
+
+void Copy() => ForTargets("Copy", toOtherPanel: true, (src, dst) => Transfer(src, dst, move: false));
+
+void Move() => ForTargets("Move", toOtherPanel: true, (src, dst) => Transfer(src, dst, move: true));
+
+void Delete() => ForTargets("Delete", toOtherPanel: false, (item, _) => Remove(item));
+
+// The panel that shows Edit mode, if one does.
+Panel? Viewer() => right.IsEditMode ? right : left.IsEditMode ? left : null;
+
+// Esc: close Edit mode. Unsaved changes are asked about first. Returns false when the view stays
+// open: the user chose Cancel, or chose Save and the save failed. `quitting`: the app is about to
+// exit, so the panels are not reread after a save (a slow folder would show a dialog during quit).
+bool ExitEditMode(bool quitting = false)
+{
+    if (Viewer() is not { } viewer) return true;
+    if (viewer.EditModeDirty)
+    {
+        int answer = MessageBox.Query("Unsaved changes", $"Save changes to\n{viewed?.Path}?", 2, "Save", "Discard", "Cancel");
+        bool stay = answer switch { 0 => !SaveEditMode(), 1 => false, _ => true };   // Esc (-1) is Cancel
+        if (stay) { viewer.FocusEditMode(); return false; }
+    }
+    viewer.CloseEditMode();
+    viewed = null;
+    if (browseItems != null && status is { } bar)
+    {
+        bar.Items = browseItems;
+        browseItems = null;
+        bar.SetNeedsDisplay();
+    }
+    bool reread = viewSaved && !quitting;
+    viewSaved = false;
+    if (reread)
+    {
+        // The file's size and date have changed.
+        var back = Active();   // a slow reread shows a dialog, which takes the focus
+        left.Reload();
+        right.Reload();
+        back.SetFocus();
+    }
+    return true;
+}
+
+// F10: quit. Unsaved changes in Edit mode can keep the app open: see top.Closing below.
+void Quit() => Application.RequestStop();
+
+// Reads at most a fixed preview so large files cannot consume unbounded memory. Runs on the worker.
+// Also notes what saving the text back unchanged needs: encoding, BOM, line ending.
+ViewedFile ReadEditMode(FileInfo file)
+{
+    const int MaxCharacters = 1_000_000;
+    Step(file);
+    // A link is read and saved through to its target, so a save does not replace the link with a file.
+    string path = file.LinkTarget != null && file.ResolveLinkTarget(returnFinalTarget: true) is { } end
+        ? end.FullName : file.FullName;
+    using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+    var stamp = File.GetLastWriteTimeUtc(path);
+    long length = stream.Length;
+    var head = new byte[4];
+    int got = stream.ReadAtLeast(head, head.Length, throwOnEndOfStream: false);
+    stream.Position = 0;
+
+    using var reader = new StreamReader(stream, detectEncodingFromByteOrderMarks: true);
+    var text = new System.Text.StringBuilder();
+    var buffer = new char[8192];
+    bool truncated = false;
+    while (text.Length < MaxCharacters)
+    {
+        Step(file);
+        int read = reader.Read(buffer, 0, Math.Min(buffer.Length, MaxCharacters - text.Length));
+        if (read == 0) break;
+        text.Append(buffer, 0, read);
+    }
+    if (text.Length >= MaxCharacters)
+    {
+        Step(file);
+        int next = reader.Read();
+        truncated = next >= 0;
+        if (truncated && char.IsHighSurrogate(text[text.Length - 1]) && char.IsLowSurrogate((char)next))
+            text.Append((char)next);
+    }
+
+    // The reader's UTF-8 always writes a BOM; write one only if the file has one.
+    var encoding = reader.CurrentEncoding;
+    if (encoding is System.Text.UTF8Encoding)
+        encoding = new System.Text.UTF8Encoding(head.AsSpan(0, got).StartsWith(encoding.Preamble));
+
+    string body = text.ToString();
+    string newLine = !body.Contains('\n') ? Environment.NewLine : body.Contains("\r\n") ? "\r\n" : "\n";
+    // A save writes one line ending for the whole file, so a file with both \r\n and bare \n lines
+    // would have the bare ones rewritten.
+    bool mixed = newLine == "\r\n" && body.Count(c => c == '\n') != body.Split("\r\n").Length - 1;
+    string? viewOnly =
+        truncated ? "too large" :   // a save would cut the file short
+        body.Contains('\0') ? "not text" :
+        // The reader puts U+FFFD where the bytes are not valid in the encoding (an ANSI file, say).
+        body.Contains('�') ? "not UTF-8" :
+        mixed ? "mixed line endings" : null;
+    if (truncated) body += $"\n\n[Edit mode truncated after {MaxCharacters:N0} characters]";
+    return new ViewedFile(path, body, encoding, newLine, stamp, length, viewOnly);
+}
+
+// F4: open the selected file for editing over both panels until Esc; F2 saves (SaveEditMode).
+// A file that could not be saved back as it is (cut short, binary, not valid in its encoding) opens
+// view-only, and the title says why.
+void EditMode()
+{
+    if (left.IsEditMode || right.IsEditMode) return;
+    var active = Active();
+    var passive = Passive();
+    if (active.Selected is not FileInfo file) return;
+
+    ViewedFile? read = null;
+    var error = RunInBackground("Edit", () => read = ReadEditMode(file));
+    // A folder count that ended meanwhile could not re-sort its panel under the worker.
+    active.CatchUp();
+    passive.CatchUp();
+    // The progress dialog or the error box took the focus: give it back when the file does not open.
+    if (error is OperationCanceledException) { active.SetFocus(); return; }
+    if (error != null) { MessageBox.ErrorQuery("Error", error.Message, "OK"); active.SetFocus(); return; }
+    if (read == null) { active.SetFocus(); return; }
+
+    try
+    {
+        active.ShowEditMode(file, read.Text, active, passive, () => ExitEditMode());
+        if (active.IsEditMode && status is { } bar)
+        {
+            // Last guard for editing: the text the viewer gives back must be the text it was given.
+            if (read.ViewOnlyReason == null && !active.EditModeFaithful)
+                read = read with { ViewOnlyReason = "unusual line endings" };
+            active.BeginEdit(read.ViewOnlyReason);
+            viewed = read;
+            viewSaved = false;
+            browseItems = bar.Items;
+            bar.Items = new StatusItem[] {
+                new(Key.Esc, "~Esc~ Back", () => ExitEditMode()),
+                new(Key.F2,  "~F2~ Save",  () => SaveEditMode(), () => Viewer()?.IsEditing == true),
+                new(Key.F10, "~F10~ Quit", Quit),
+            };
+            bar.SetNeedsDisplay();
+        }
+    }
+    catch (Exception ex)
+    {
+        MessageBox.ErrorQuery("Error", ex.Message, "OK");
+        if (!active.IsEditMode) active.SetFocus();
+    }
+}
+
+// F2 in Edit mode: save the edited text in the file's own encoding and line ending. Asks first when
+// the file has changed on disk since it was read. Returns false when nothing was saved.
+bool SaveEditMode()
+{
+    if (Viewer() is not { IsEditing: true } viewer || viewed is not { } file) return false;
+    try
+    {
+        var now = new FileInfo(file.Path);
+        if ((!now.Exists || now.LastWriteTimeUtc != file.StampUtc || now.Length != file.Length)
+            && MessageBox.Query("Save", $"{now.Name}\nwas changed or removed on disk since it was opened.\nSave over it?", 1, "Yes", "No") != 0)
+            return false;
+
+        string content = viewer.EditModeContent;   // lines joined with \n
+        string text = file.NewLine == "\n" ? content : content.Replace("\n", file.NewLine);
+        (DateTime Stamp, long Length) written = default;
+        var error = RunInBackground("Save", () => written = WriteViewed(file, text));
+        if (error is OperationCanceledException) return false;
+        if (error != null) { MessageBox.ErrorQuery("Error", error.Message, "OK"); return false; }
+
+        viewed = file with { StampUtc = written.Stamp, Length = written.Length };
+        viewer.EditModeSaved(content);
+        viewSaved = true;
+        return true;
+    }
+    catch (Exception ex)
+    {
+        MessageBox.ErrorQuery("Error", ex.Message, "OK");
+        return false;
+    }
+    finally { viewer.FocusEditMode(); }   // the dialogs took the focus
+}
+
+// Writes the text beside the file and then swaps it in, so a failed save leaves the file as it was.
+// Runs on the worker. Returns the new date and length, to compare at the next save.
+(DateTime Stamp, long Length) WriteViewed(ViewedFile file, string text)
+{
+    var target = new FileInfo(file.Path);
+    Step(target);
+    string temp = System.IO.Path.Combine(target.DirectoryName ?? "", $".{Guid.NewGuid():N}.tmp");
+    try
+    {
+        File.WriteAllText(temp, text, file.Encoding);
+        Step(target);   // last point where Cancel still leaves the file untouched
+        // Replace needs the file to exist. On Windows it keeps the file's attributes and permissions.
+        // Elsewhere it is a plain rename of the temp file, so the mode (the executable bit, say) is
+        // copied over first.
+        if (target.Exists && !OperatingSystem.IsWindows()) File.SetUnixFileMode(temp, target.UnixFileMode);
+        if (target.Exists) File.Replace(temp, target.FullName, null);
+        else File.Move(temp, target.FullName);
+    }
+    catch
+    {
+        try { File.Delete(temp); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        throw;
+    }
+    target.Refresh();
+    return (target.LastWriteTimeUtc, target.Length);
+}
+
+// Moves one entry to the Recycle Bin. The shell handles directory links without traversing targets.
+// Some entries cannot be recycled (a network share, a drive without a bin, an entry larger than the
+// bin). The shell would delete those for good, so WantNukeWarning makes it ask first, in a window of
+// its own. Returns false when the user said no there: the entry is left alone and stays marked.
+// Outside Windows, Trash does the work.
+bool Remove(FileSystemInfo item)
+{
+    Step(item);
+    if (!OperatingSystem.IsWindows()) { Trash(item); return true; }
+    // Native.FileOp has the 64-bit layout; in a 32-bit process the shell would misread it.
+    if (!Environment.Is64BitProcess)
+        throw new PlatformNotSupportedException("Delete needs the 64-bit build of this app.");
+
+    const int Cancelled = 1223;   // ERROR_CANCELLED
+    var op = new Native.FileOp
+    {
+        Owner = Native.TerminalWindow(),   // so the shell's warning opens over the terminal, not behind it
+        Function = Native.Delete,
+        From = item.FullName + "\0\0",       // a list of paths: each ends with \0, the list with one more
+        Flags = Native.AllowUndo | Native.NoConfirmation | Native.Silent
+              | Native.NoConnectedElements | Native.WantNukeWarning,
+    };
+    int result = Native.SHFileOperation(ref op);
+    if (op.Aborted || result == Cancelled) return false;
+    // The shell has its own error codes here, not Win32 ones, and has already shown its own message.
+    if (result != 0)
+        throw new IOException($"{item.Name}: could not be moved to the Recycle Bin (shell error 0x{result:X}).");
+    return true;
+}
+
+// Moves one entry to the trash outside Windows, where .NET has no call for it: the desktop's own tool
+// does it, so the entry can be restored from there. Linux: gio (part of GLib), or trash-put from
+// trash-cli. macOS: Finder. Without such a tool this fails; it never deletes for good instead.
+void Trash(FileSystemInfo item)
+{
+    string path = item.FullName;
+    (string Tool, string[] Arguments)[] tools = OperatingSystem.IsMacOS()
+        ? new[] { ("osascript", new[] { "-e", "on run argv",
+                                         "-e", "tell application \"Finder\" to delete POSIX file (item 1 of argv)",
+                                         "-e", "end run", path }) }
+        : new[] { ("gio", new[] { "trash", "--", path }), ("trash-put", new[] { "--", path }) };
+
+    foreach (var (tool, arguments) in tools)
+    {
+        // Everything redirected: the tool must not write over the screen or wait for the keyboard.
+        var start = new System.Diagnostics.ProcessStartInfo(tool)
+            { RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true };
+        foreach (string a in arguments) start.ArgumentList.Add(a);
+
+        System.Diagnostics.Process? process;
+        try { process = System.Diagnostics.Process.Start(start); }
+        catch (System.ComponentModel.Win32Exception) { continue; }   // not installed: try the next tool
+        if (process == null) continue;
+        using (process)
+        {
+            process.StandardInput.Close();
+            var output = process.StandardOutput.ReadToEndAsync();   // drained, so a full pipe cannot block the tool
+            string complaint = process.StandardError.ReadToEnd().Trim();
+            output.Wait();
+            process.WaitForExit();
+            if (process.ExitCode == 0) return;
+            throw new IOException(complaint == "" ? $"{item.Name}: {tool} failed with exit code {process.ExitCode}."
+                                                  : $"{item.Name}: {complaint}");
+        }
+    }
+    throw new PlatformNotSupportedException(OperatingSystem.IsMacOS()
+        ? "Cannot move to the Trash: osascript was not found."
+        : "Cannot move to the Trash: install gio (GLib) or trash-cli.");
+}
+
+// The path with the links in it followed, so that two ways to the same folder compare as equal.
+// The part that does not exist yet, and a link that cannot be resolved, stay as written.
+static string RealPath(string path)
+{
+    path = System.IO.Path.GetFullPath(path);
+    string real = System.IO.Path.GetPathRoot(path) ?? "";
+    var separators = new[] { System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar };
+    foreach (string part in path[real.Length..].Split(separators, StringSplitOptions.RemoveEmptyEntries))
+    {
+        real = System.IO.Path.Combine(real, part);
+        try
+        {
+            var entry = new DirectoryInfo(real);
+            if (entry.LinkTarget != null && entry.ResolveLinkTarget(returnFinalTarget: true) is { } target)
+                real = target.FullName;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+    }
+
+    // Windows: a subst drive or a mapped drive is not a link, so the loop above misses it. The system
+    // resolves those for the part that exists; the part that does not exist yet is added back.
+    if (OperatingSystem.IsWindows())
+    {
+        string head = real, rest = "";
+        while (!Directory.Exists(head) && System.IO.Path.GetDirectoryName(head) is { } up)
+        {
+            string last = System.IO.Path.GetFileName(head);
+            rest = rest == "" ? last : System.IO.Path.Combine(last, rest);
+            head = up;
+        }
+        if (Directory.Exists(head) && Native.FinalPath(head) is { } final)
+            real = rest == "" ? final : System.IO.Path.Combine(final, rest);
+    }
+    return real;
+}
+
+// Copies or moves one entry to `dst`. A folder is merged into an existing folder of the same name;
+// an existing file is replaced only after ConfirmOverwrite agrees. Returns false when something was
+// skipped, i.e. the entry was not transferred in full. `parents` is for the recursion only: the real
+// paths of the folders being copied above this entry.
+bool Transfer(FileSystemInfo src, string dst, bool move, List<string>? parents = null)
+{
+    Step(src);
+    char sep = System.IO.Path.DirectorySeparatorChar;
+    StringComparison pathComparison = OperatingSystem.IsWindows()
+        ? StringComparison.OrdinalIgnoreCase
+        : StringComparison.Ordinal;
+    string Slash(string path) => System.IO.Path.EndsInDirectorySeparator(path) ? path : path + sep;
+    // True when `path` is `folder` itself or lies inside it.
+    bool Inside(string path, string folder) => Slash(path).StartsWith(Slash(folder), pathComparison);
+
+    // Compared as written at every level, and once more by real path for the entry the command
+    // started with: the other panel may have reached a folder inside the source through a link, and
+    // the copy would then nest into itself. Only the folder the source is in is resolved, not the
+    // source: when that is a link, it is the link that must not contain the destination, not its target.
+    // On Windows the entries are also compared by identity (Holds): a share of this very machine
+    // (\\localhost\c$\work, or a drive mapped to it) names the same folder with a path that no
+    // resolving turns into the local one.
+    bool RealInside()
+    {
+        string? folder = System.IO.Path.GetDirectoryName(src.FullName);
+        string realSrc = folder == null ? src.FullName : System.IO.Path.Combine(RealPath(folder), src.Name);
+        return Inside(RealPath(dst), realSrc)
+            || (src is FileInfo || src.LinkTarget == null) && Holds(src.FullName, dst);
+    }
+    // True when `path`, or a folder above it, is the very entry `entry` names, however it was reached.
+    // Windows only; elsewhere, and for what cannot be opened, false.
+    bool Holds(string entry, string path)
+    {
+        if (!OperatingSystem.IsWindows() || Native.Identity(entry) is not { } id) return false;
+        for (string? p = path; p != null; p = System.IO.Path.GetDirectoryName(p))
+            if (Native.Identity(p) is { } other && other == id) return true;
+        return false;
+    }
+    if (Inside(dst, src.FullName) || parents == null && RealInside())
+        throw new IOException($"{src.Name}: the destination is the source itself or a folder inside it.");
+
+    if (src is FileInfo file)
+    {
+        if (Directory.Exists(dst)) throw new IOException($"{dst} is a folder, not a file.");
+        if (!ConfirmOverwrite(file, new FileInfo(dst))) return false;
+        // Windows: the system's own copy, which can be cancelled in the middle of a large file (it
+        // then removes the unfinished destination). Elsewhere a file is copied in one uninterruptible call.
+        if (OperatingSystem.IsWindows())
+            Native.CopyOrMove(file.FullName, dst, move, () => cancelled.IsCancellationRequested);
+        else if (move) File.Move(file.FullName, dst, overwrite: true);   // works across drives
+        else File.Copy(file.FullName, dst, overwrite: true);
+        return true;
+    }
+
+    var dir = (DirectoryInfo)src;
+    if (File.Exists(dst)) throw new IOException($"{dst} is a file, not a folder.");
+    // The drive a path is on. Outside Windows every path has the root "/", so there it is the
+    // longest mount point the path lies in.
+    // A rename happens inside the folder that holds the entry, so that folder is looked at, by real
+    // path: a junction or mount point to another drive, or a subst drive, is then seen for what it is.
+    string Volume(string path)
+    {
+        string folder = RealPath(System.IO.Path.GetDirectoryName(path) ?? path);
+        return OperatingSystem.IsWindows()
+            ? System.IO.Path.GetPathRoot(folder) ?? ""
+            : DriveInfo.GetDrives().Select(d => d.Name).Where(mount => Inside(folder, mount))
+                .OrderByDescending(mount => mount.Length).FirstOrDefault() ?? "/";
+    }
+    // Fast path: nothing to merge with and no drive to cross, so the folder moves as one piece.
+    // (A rename cannot cross drives; the entry-by-entry move below can.)
+    if (move && !Directory.Exists(dst) && string.Equals(Volume(dir.FullName), Volume(dst), pathComparison))
+    {
+        try { Directory.Move(dir.FullName, dst); return true; }
+        // A volume mounted in a folder can still look like the same drive. The system then refuses
+        // the rename (ERROR_NOT_SAME_DEVICE) and the entry-by-entry move below does the work.
+        catch (IOException ex) when (OperatingSystem.IsWindows() && ex.HResult == unchecked((int)0x80070011)) { }
+    }
+
+    // A symlink or junction is copied by content and then removed itself, so the folder it points to
+    // is never emptied. Following it must not lead back into the copy, or the copy would never end:
+    // not through the destination, and not through a folder already being copied further up.
+    bool link = dir.LinkTarget != null;
+    string real = link ? dir.ResolveLinkTarget(returnFinalTarget: true)!.FullName : dir.FullName;
+    parents ??= new();
+    if (link && (Inside(dst, real) || Holds(real, dst) || parents.Any(p => Inside(p, real))))
+        throw new IOException($"{dir.FullName}: this link leads back into what is being copied.");
+
+    Directory.CreateDirectory(dst);
+    bool moveContents = move && !link;
+    bool complete = true;
+    parents.Add(real);
+    foreach (var entry in dir.GetFileSystemInfos())
+        complete &= Transfer(entry, System.IO.Path.Combine(dst, entry.Name), moveContents, parents);
+    parents.RemoveAt(parents.Count - 1);
+    if (move && complete) dir.Delete();   // not recursive: it goes only once everything inside has gone
+    return complete;
+}
+
+// Asks before replacing an existing file, showing the size and date of both files.
+// Returns false for Skip; Cancel (or Esc) aborts the whole command.
+// Called on the worker thread, so the dialog is shown through OnUi.
+bool ConfirmOverwrite(FileInfo src, FileInfo dst)
+{
+    if (!dst.Exists) return true;
+    return OnUi(() =>
+    {
+        if (overwriteAll) return true;
+        string Line(string label, FileInfo f) =>
+            $"{label,-9} {f.Length,15:N0}  {f.LastWriteTime:yyyy-MM-dd HH:mm:ss}";
+        int choice = MessageBox.Query("File already exists",
+            $"{dst.FullName}\n\n{Line("New:", src)}\n{Line("Existing:", dst)}",
+            "Overwrite", "All", "Skip", "Cancel");
+        switch (choice)
+        {
+            case 0: return true;
+            case 1: overwriteAll = true; return true;
+            case 2: return false;
+            default: throw new OperationCanceledException();
+        }
+    });
+}
+
+// A modal dialog with one text field, used by NewFile and Rename.
+// Returns the trimmed text, or null when cancelled (Esc) or left empty. Text left as `initial` comes
+// back untrimmed, so Rename does not rename a name with leading or trailing spaces that was not edited.
+string? AskName(string title, string initial, string okText)
+{
+    string? name = null;
+    var input = new TextField(initial) { X = 7, Y = 1, Width = Dim.Fill(1) };
+    var ok = new Button(okText, is_default: true);   // default button: Enter in the text field accepts
+    var cancel = new Button("Cancel");
+    ok.Clicked += () => { name = input.Text.ToString(); Application.RequestStop(); };
+    cancel.Clicked += () => Application.RequestStop();
+
+    var dialog = new Dialog(title, 60, 7);
+    dialog.Add(new Label("Name:") { X = 1, Y = 1 }, input);   // added before the buttons, so the field has the focus
+    dialog.AddButton(ok);
+    dialog.AddButton(cancel);
+    Application.Run(dialog);
+    return string.IsNullOrWhiteSpace(name) ? null : name == initial ? name : name.Trim();
+}
+
+// Full path of `name` inside `dir`. Rejects "." and "..", path separators and other characters a
+// file name cannot contain, so the result never points outside `dir`.
+static string PathIn(string dir, string name)
+{
+    // An empty folder would make the path relative to the working directory.
+    if (dir == "") throw new IOException("No folder is open in this panel.");
+    if (name is "." or ".." || name.IndexOfAny(System.IO.Path.GetInvalidFileNameChars()) >= 0)
+        throw new IOException($"\"{name}\" is not a valid name.");
+    return System.IO.Path.Combine(dir, name);
+}
+
+// Shift+F4: create an empty text file in the active panel. A name typed without an extension gets ".txt".
+void NewFile()
+{
+    var active = Active();     // remember before the dialog steals focus
+    var passive = Passive();
+    if (AskName("New text file", "", "Create") is { } name)
+    {
+        if (System.IO.Path.GetExtension(name) == "") name += ".txt";
+        try
+        {
+            string path = PathIn(active.Dir, name);
+            new FileStream(path, FileMode.CreateNew).Dispose();   // CreateNew fails instead of emptying an existing file
+            active.Reload(path);   // put the cursor on the new file
+            passive.Reload();
+        }
+        catch (Exception ex) { MessageBox.ErrorQuery("Error", ex.Message, "OK"); }
+    }
+    active.SetFocus();
+}
+
+// F2: rename the file or folder under the cursor, or, when entries are marked, the marked files
+// (see RenameMarked). Fails if the new name is already taken; it never replaces anything.
+void Rename()
+{
+    var active = Active();     // remember before the dialog steals focus
+    var passive = Passive();
+    if (active.HasMarks) { RenameMarked(active, passive); active.SetFocus(); return; }
+    var item = active.Selected;
+    if (item == null) return;
+    if (AskName("Rename", item.Name, "Rename") is { } name && name != item.Name)
+    {
+        try
+        {
+            string path = PathIn(active.Dir, name);
+            if (item is DirectoryInfo) Directory.Move(item.FullName, path);
+            else File.Move(item.FullName, path);
+            active.Reload(path);   // keep the cursor on the renamed entry
+            passive.Reload();
+        }
+        catch (Exception ex) { MessageBox.ErrorQuery("Error", ex.Message, "OK"); }
+    }
+    active.SetFocus();
+}
+
+// F2 with entries marked: give all marked files one name, numbered in list order and each keeping its
+// own extension: "name (1).txt", "name (2).jpg", ... Marked folders are left alone (and stay marked).
+// A number whose name is already taken is skipped, so nothing is replaced; a file that already has its
+// numbered name stays as it is. Runs on the worker like Copy: the run stops at the first error, and
+// the files not renamed stay marked.
+void RenameMarked(Panel active, Panel passive)
+{
+    var files = active.Targets.OfType<FileInfo>().ToList();
+    if (files.Count == 0)
+    {
+        MessageBox.ErrorQuery("Rename", "Only folders are marked. Renaming many entries skips folders.", "OK");
+        return;
+    }
+    string initial = System.IO.Path.GetFileNameWithoutExtension(files[0].Name);
+    if (AskName($"Rename {files.Count} files", initial, "Rename") is not { } name) return;
+
+    string dir = active.Dir;
+    // Windows names ignore case: a file that only differs in case from its new name is itself, not a clash.
+    var same = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+    var done = new List<FileInfo>();   // filled by the worker, read once it has finished
+    var error = RunInBackground("Rename", () =>
+    {
+        int n = 0;
+        foreach (var file in files)
+        {
+            Step(file);
+            string path;
+            do path = PathIn(dir, $"{name} ({++n}){file.Extension}");
+            while (!string.Equals(path, file.FullName, same) && (File.Exists(path) || Directory.Exists(path)));
+            // File.Move fails if the name was taken meanwhile; a case-only change is allowed.
+            if (path != file.FullName) File.Move(file.FullName, path);
+            done.Add(file);
+        }
+    });
+    done.ForEach(active.Unmark);
+    if (error != null && error is not OperationCanceledException) MessageBox.ErrorQuery("Error", error.Message, "OK");
+    active.Reload();
+    passive.Reload();
+}
+
+// F7: create a folder in the active panel.
+void NewFolder()
+{
+    var active = Active();     // remember before the dialog steals focus
+    var passive = Passive();
+    if (AskName("New folder", "", "Create") is { } name)
+    {
+        try
+        {
+            string path = PathIn(active.Dir, name);
+            if (Directory.Exists(path) || File.Exists(path))
+                throw new IOException($"\"{name}\" already exists.");
+            Directory.CreateDirectory(path);
+            active.Reload(path);   // put the cursor on the new folder
+            passive.Reload();
+        }
+        catch (Exception ex) { MessageBox.ErrorQuery("Error", ex.Message, "OK"); }
+    }
+    active.SetFocus();
+}
+
+// Alt+F7: find files and folders by name below the active panel's directory. The search runs on a
+// background thread and the result list fills in while it runs; Enter jumps to the chosen entry.
+void Find()
+{
+    const int Limit = 10_000;   // stop here rather than fill memory when the pattern matches everything
+    var active = Active();      // remember before the dialogs steal focus
+    string root = active.Dir;
+    if (AskName("Find files", "", "Find") is not { } pattern) { active.SetFocus(); return; }
+    // Plain text finds names that contain it; with * or ? the whole name has to match.
+    if (pattern.IndexOfAny(new[] { '*', '?' }) < 0) pattern = $"*{pattern}*";
+    if (pattern == "*.*") pattern = "*";   // the usual way to say "everything", including names without a dot
+
+    var found = new List<FileSystemInfo>();   // written by the search thread, read by the UI: always lock it
+    var shown = new List<FileSystemInfo>();   // UI thread only: what the list displays
+    bool searching = true, closed = false;    // UI thread only
+    string? failed = null;                    // UI thread only: why the search broke off, if it did
+    FileSystemInfo? chosen = null;
+    var cancel = new CancellationTokenSource();
+
+    var results = new TypeSearchListView(new PathRows(shown, root)) { Width = Dim.Fill(), Height = Dim.Fill(2) };
+    var state = new Label("Searching...") { AutoSize = false, Y = Pos.Bottom(results), Width = Dim.Fill(), Height = 1 };
+    var go = new Button("Go to", is_default: true);
+    var close = new Button("Close");
+    var dialog = new Dialog($"Find \"{pattern}\" in {root}");   // no size given: 85% of the screen
+    dialog.Add(results, state);   // added before the buttons, so the list has the focus
+    dialog.AddButton(go);
+    dialog.AddButton(close);
+
+    void Pick()
+    {
+        chosen = shown.ElementAtOrDefault(results.SelectedItem);
+        if (chosen != null) Application.RequestStop();
+    }
+    results.OpenSelectedItem += _ => Pick();   // Enter on a result
+    go.Clicked += Pick;
+    close.Clicked += () => Application.RequestStop();
+
+    // Copies what the search thread has found so far into the list.
+    void Refresh()
+    {
+        if (closed) return;
+        int before = shown.Count;
+        lock (found) shown.AddRange(found.GetRange(shown.Count, found.Count - shown.Count));
+        if (shown.Count > before)
+        {
+            // Only a fresh source refreshes the ListView's type-to-search index. It also resets the
+            // cursor and the scroll position, so both are put back.
+            int cursor = results.SelectedItem, top = results.TopItem;
+            results.Source = new PathRows(shown, root);
+            results.SelectedItem = cursor;
+            results.TopItem = top;
+        }
+        state.Text = failed != null ? $"Search failed: {failed}"
+                   : searching ? $"Searching... {shown.Count} found"
+                   : shown.Count >= Limit ? $"Stopped at the first {Limit} matches"
+                   : $"{shown.Count} found";
+        results.SetNeedsDisplay();
+    }
+
+    // The list is refreshed on a timer, not per match, so a pattern that matches thousands of entries
+    // does not flood the UI thread.
+    object timer = Application.MainLoop.AddTimeout(TimeSpan.FromMilliseconds(200), _ => { Refresh(); return searching; });
+    Task.Run(() =>
+    {
+        string? error = null;
+        try
+        {
+            FindIn(new DirectoryInfo(root), pattern, cancel.Token, e =>
+            {
+                lock (found) { found.Add(e); if (found.Count >= Limit) cancel.Cancel(); }
+            });
+        }
+        catch (OperationCanceledException) { }   // dialog closed, or the limit was reached
+        catch (Exception ex) { error = ex.Message; }   // unexpected: say so, rather than "Searching..." forever
+        Application.MainLoop?.Invoke(() => { searching = false; failed = error; Refresh(); });
+    });
+
+    Application.Run(dialog);
+    closed = true;
+    cancel.Cancel();   // stop a search that is still running
+    Application.MainLoop.RemoveTimeout(timer);
+
+    if (chosen != null) active.GoTo(chosen);
+    active.SetFocus();
+}
+
+// Depth-first walk that reports every entry whose name matches. Like Panel.DirSize, it skips folders
+// it cannot read and does not follow links or junctions.
+static void FindIn(DirectoryInfo dir, string pattern, CancellationToken stop, Action<FileSystemInfo> found)
+{
+    try
+    {
+        foreach (var e in dir.EnumerateFileSystemInfos())
+        {
+            stop.ThrowIfCancellationRequested();
+            if (System.IO.Enumeration.FileSystemName.MatchesSimpleExpression(pattern, e.Name, ignoreCase: true)) found(e);
+            if (e is DirectoryInfo d && !d.Attributes.HasFlag(FileAttributes.ReparsePoint)) FindIn(d, pattern, stop, found);
+        }
+    }
+    catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or System.Security.SecurityException) { }
+}
+
+// Alt+F1: switch the active panel to another drive. On Windows the root of a drive has no ".." row,
+// so this is the only way from one drive to another.
+void ChangeDrive()
+{
+    var active = Active();     // remember before the dialog steals focus
+    List<string> drives;
+    try { drives = DriveInfo.GetDrives().Where(d => d.IsReady).Select(d => d.Name).ToList(); }
+    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+    {
+        MessageBox.ErrorQuery("Error", ex.Message, "OK");
+        active.SetFocus();
+        return;
+    }
+    string? chosen = null;
+
+    var list = new TypeSearchListView(drives) { Width = Dim.Fill(), Height = Dim.Fill(2) };
+    int current = drives.FindIndex(d => active.Dir.StartsWith(d, StringComparison.OrdinalIgnoreCase));
+    if (current > 0) list.SelectedItem = current;
+    var go = new Button("Go to", is_default: true);
+    var cancel = new Button("Cancel");
+    var dialog = new Dialog("Drive", 30, Math.Clamp(drives.Count, 1, 15) + 4);
+    dialog.Add(list);   // added before the buttons, so the list has the focus
+    dialog.AddButton(go);
+    dialog.AddButton(cancel);
+
+    void Pick()
+    {
+        chosen = drives.ElementAtOrDefault(list.SelectedItem);
+        Application.RequestStop();
+    }
+    list.OpenSelectedItem += _ => Pick();   // Enter on a drive
+    go.Clicked += Pick;
+    cancel.Clicked += () => Application.RequestStop();
+
+    Application.Run(dialog);
+    if (chosen != null) active.ChangeDir(chosen);
+    active.SetFocus();
+}
+
+// Ctrl+Left / Ctrl+Right: point one panel at the other panel's folder. The focus stays where it was.
+void MirrorDir(Panel from, Panel to)
+{
+    var active = Active();
+    if (from.Dir != to.Dir) to.ChangeDir(from.Dir);
+    active.SetFocus();
+}
+
+// False while Edit mode is open. The editor has the focus then, and Active() is the panel that hosts it
+// and the listings are hidden, so a command would act on an entry the user cannot see. Every
+// command except Quit is switched off with this; the bar draws them as disabled.
+bool Browsing() => !left.IsEditMode && !right.IsEditMode;
+
+// A narrow terminal clips the bar on the right, so the plain keys come first (they fit in 80 columns),
+// then the Shift/Alt commands (up to here fits in about 120), then reread and the sort shortcuts.
+status = new StatusBar(new StatusItem[] {
+    new(Key.Space,             "~Spc~ DSize", () => Active().CalcSize(), Browsing),
+    new(Key.F2,                "~F2~ Ren",  Rename, Browsing),
+    new(Key.F4,                "~F4~ Edt",    EditMode, Browsing),
+    new(Key.F5,                "~F5~ Cp",    Copy, Browsing),
+    new(Key.F6,                "~F6~ Mv",    Move, Browsing),
+    new(Key.F7,                "~F7~ Mkd",   NewFolder, Browsing),
+    new(Key.F10,               "~F10~ Qt",   Quit),
+    new(Key.ShiftMask | Key.F4, "~Sh+F4~ File",    NewFile, Browsing),
+    new(Key.ShiftMask | Key.CursorUp, "~Sh+↑~ Mark", () => Active().ToggleMark(moveDown: false), Browsing),
+    new(Key.ShiftMask | Key.CursorDown, "~Sh+↓~ Mark", () => Active().ToggleMark(moveDown: true), Browsing),
+    new(Key.CtrlMask | Key.A,           "~Ctl+A~ All",  () => Active().SelectAll(), Browsing),
+    new(Key.AltMask | Key.F7,   "~Alt+F7~ Find",  Find, Browsing),
+    new(Key.AltMask | Key.F1,   "~Alt+F1~ Drv", ChangeDrive, Browsing),
+    new(Key.CtrlMask | Key.CursorRight, "~^→~ L→R", () => MirrorDir(left, right), Browsing),
+    new(Key.CtrlMask | Key.CursorLeft,  "~^←~ R→L", () => MirrorDir(right, left), Browsing),
+    new(Key.F13,               "~Sort:~",   null),
+    new(Key.CtrlMask | Key.F3, "~^F3~ Nm",   () => Active().SetSort(SortMode.Name), Browsing),
+    new(Key.CtrlMask | Key.F4, "~^F4~ Ext",    () => Active().SetSort(SortMode.Extension), Browsing),
+    new(Key.CtrlMask | Key.F5, "~^F5~ Dt",   () => Active().SetSort(SortMode.Date), Browsing),
+    new(Key.CtrlMask | Key.F6, "~^F6~ Sz",   () => Active().SetSort(SortMode.Size), Browsing),
+    // Reread both panels, to pick up changes made outside the app.
+    new(Key.CtrlMask | Key.R,  "~^R~ Reload", () => { left.Reload(); right.Reload(); }, Browsing),
+    // The Delete key arrives as DeleteChar. Key.Delete is code 127, which many terminals send for
+    // Backspace, so binding it would make Backspace delete.
+    new(Key.DeleteChar,        "~Del~ Del",  Delete, Browsing),
+});
+
+// Black background like the panels instead of the default grey bar. The disabled items are dark grey.
+status.ColorScheme = new ColorScheme
+{
+    Normal = new Terminal.Gui.Attribute(Color.Gray, Color.Black),
+    Focus = new Terminal.Gui.Attribute(Color.Gray, Color.Black),
+    HotNormal = new Terminal.Gui.Attribute(Color.BrightCyan, Color.Black),
+    HotFocus = new Terminal.Gui.Attribute(Color.BrightCyan, Color.Black),
+    Disabled = new Terminal.Gui.Attribute(Color.DarkGray, Color.Black),
+};
+
+// Every way out goes through here: F10, and Ctrl+Q, which Terminal.Gui binds as its own quit key
+// and handles even while the editor has the focus. Unsaved changes are asked about first.
+top.Closing += e => { if (!ExitEditMode(quitting: true)) e.Cancel = true; };
+
+top.Add(left, right, status);
+// Shutdown restores the terminal, so it must run even when something throws.
+try { Application.Run(); }
+finally { Application.Shutdown(); }
+
+enum SortMode { Name, Extension, Date, Size }
+
+// A file as Edit mode read it. `Path` is the file itself (a link resolved to its target). `NewLine`
+// is the file's line ending. `StampUtc` and `Length` are the file's when it was read or last saved,
+// to notice a change made outside. `ViewOnlyReason` is set when a save could not keep the file intact.
+record ViewedFile(string Path, string Text, System.Text.Encoding Encoding, string NewLine,
+    DateTime StampUtc, long Length, string? ViewOnlyReason);
+
+class Panel : FrameView
+{
+    public string Dir { get; private set; } = "";
+    public SortMode Sort { get; private set; } = SortMode.Name;
+    public bool Descending { get; private set; }
+    // True while a Copy/Move/Delete/Edit mode worker runs (set by RunInBackground, UI thread only).
+    // The panels must not be reloaded then.
+    public static bool Busy;
+
+    readonly ListView list;
+    List<FileSystemInfo> items = new();
+    // Folder sizes requested with Space, by full path; null while still being counted. `Partial`
+    // means some subfolders could not be read, so the real size is larger.
+    // Only touched on the UI thread. Replaced (not cleared) when the directory changes,
+    // so a count that finishes late writes into the old, discarded dictionary.
+    Dictionary<string, (long Bytes, bool Partial)?> dirSizes = new();
+    // Stops the folder counts of the directory the panel has left; replaced together with dirSizes.
+    CancellationTokenSource sizeStop = new();
+    // Entries marked for file operations, by full path. Always a subset of `items` (Load prunes it).
+    readonly HashSet<string> marked = new();
+    // A folder count ended while a worker ran (Busy), so the size order is out of date. See CatchUp.
+    bool resort;
+    EditModeText? editMode;
+    Panel? editModeReturnFocus;
+    string? editModeTitle;
+    string? editModeName;
+    // While Edit mode is open this panel covers the whole width and `hiddenPanel` is out of sight.
+    Panel? hiddenPanel;
+    Pos? savedX;
+    Dim? savedWidth;
+    public bool IsEditMode => editMode != null;
+    // The open file can be changed (it is not view-only).
+    public bool IsEditing => editMode is { ReadOnly: false };
+    public bool EditModeDirty => editMode is { ReadOnly: false, Dirty: true };
+    // The viewer gives back the text it was given; false means editing would not be safe.
+    public bool EditModeFaithful => editMode is { Faithful: true };
+    // The viewer's text, lines joined with \n.
+    public string EditModeContent => editMode?.Content ?? "";
+    public void EditModeSaved(string content) => editMode?.MarkSaved(content);
+    public void FocusEditMode() => editMode?.SetFocus();
+
+    // Makes the open file editable, or leaves it view-only and names the reason in the title.
+    public void BeginEdit(string? viewOnlyReason)
+    {
+        if (editMode == null) return;
+        editMode.ReadOnly = viewOnlyReason != null;
+        Title = viewOnlyReason == null ? $"[Edit] {editModeName}" : $"[View only: {viewOnlyReason}] {editModeName}";
+    }
+
+    public Panel(string dir)
+    {
+        list = new SpaceKeyListView(CalcSize) { Width = Dim.Fill(), Height = Dim.Fill() };
+        ColorScheme = new ColorScheme
+        {
+            Normal = new Terminal.Gui.Attribute(Color.Gray, Color.Black),
+            Focus = new Terminal.Gui.Attribute(Color.Gray, Color.Black),
+            HotNormal = new Terminal.Gui.Attribute(Color.Gray, Color.Black),
+            HotFocus = new Terminal.Gui.Attribute(Color.Gray, Color.Black),
+            Disabled = new Terminal.Gui.Attribute(Color.Gray, Color.Black),
+        };
+        list.ColorScheme = new ColorScheme
+        {
+            Normal = new Terminal.Gui.Attribute(Color.Gray, Color.Black),
+            Focus = new Terminal.Gui.Attribute(Color.Black, Color.Gray),
+            // The cursor of the panel without the focus.
+            HotNormal = new Terminal.Gui.Attribute(Color.Gray, Color.Black),
+            HotFocus = new Terminal.Gui.Attribute(Color.Black, Color.Gray),
+            Disabled = new Terminal.Gui.Attribute(Color.Gray, Color.Black),
+        };
+        Add(list);
+        list.OpenSelectedItem += _ => Open();   // Enter
+        list.RowRender += ColorRow;
+        // The start folder may be unreadable. Its error is shown once; then the nearest folder that
+        // can be read is taken without further messages: a parent, or else the user's own folder.
+        if (!Load(dir))
+        {
+            var fallbacks = new List<string>();
+            try
+            {
+                for (var up = new DirectoryInfo(dir).Parent; up != null; up = up.Parent) fallbacks.Add(up.FullName);
+            }
+            catch (Exception ex) when (ex is ArgumentException or IOException or System.Security.SecurityException) { }
+            fallbacks.Add(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+            foreach (string fallback in fallbacks)
+                if (fallback != "" && Load(fallback, quiet: true)) break;
+        }
+        list.KeystrokeNavigator.TypingDelay = 1500;
+    }
+
+    public void ShowEditMode(FileInfo file, string text, Panel returnFocus, Panel other, Action close)
+    {
+        if (editMode != null) return;
+        editModeReturnFocus = returnFocus;
+        editModeTitle = Title.ToString();
+        editModeName = file.Name;
+        editMode = new EditModeText(text, close, file.Extension)
+        {
+            X = 0, Y = 0, Width = Dim.Fill(), Height = Dim.Fill(),
+            ReadOnly = true, WordWrap = false,
+        };
+        list.Visible = false;
+        hiddenPanel = other;
+        savedX = X;
+        savedWidth = Width;
+        other.Visible = false;
+        X = 0;
+        Width = Dim.Fill();
+        Title = $"[Edit mode] {file.Name}";
+        Add(editMode);
+        editMode.SetFocus();
+    }
+
+    public void CloseEditMode()
+    {
+        if (editMode == null) return;
+        Remove(editMode);
+        editMode = null;
+        list.Visible = true;
+        if (hiddenPanel != null) { hiddenPanel.Visible = true; hiddenPanel = null; }
+        X = savedX!;
+        Width = savedWidth!;
+        Title = editModeTitle!;
+        editModeTitle = null;
+        var returnFocus = editModeReturnFocus;
+        editModeReturnFocus = null;
+        returnFocus?.SetFocus();
+    }
+
+    public FileSystemInfo? Selected =>
+        list.SelectedItem >= 0 && list.SelectedItem < items.Count && list.SelectedItem > (HasParent ? 0 : -1)
+            ? items[list.SelectedItem] : null;
+
+    bool HasParent { get; set; }   // set by Load: the directory has a parent, so row 0 is ".."
+
+    // What Copy/Move/Delete act on: the marked entries in list order, or the one under the cursor
+    // when nothing is marked. Never contains the ".." row.
+    public List<FileSystemInfo> Targets =>
+        marked.Count > 0 ? items.Where(e => marked.Contains(e.FullName)).ToList()
+        : Selected is { } s ? new() { s } : new();
+
+    // Shift+Up/Down: mark or unmark the entry under the cursor, then move in the pressed direction.
+    public void ToggleMark(bool moveDown)
+    {
+        if (Selected is { } s && !marked.Remove(s.FullName)) marked.Add(s.FullName);
+        if (moveDown) list.MoveDown(); else list.MoveUp();
+        list.SetNeedsDisplay();
+    }
+
+    public void SelectAll()
+    {
+        foreach (var entry in items.Skip(HasParent ? 1 : 0))
+            marked.Add(entry.FullName);
+        list.SetNeedsDisplay();
+    }
+
+    public void Unmark(FileSystemInfo entry) => marked.Remove(entry.FullName);
+
+    public bool HasMarks => marked.Count > 0;
+
+    // Row colours: marked rows get red text. The background is the one the ListView would
+    // have used, so the cursor bar is kept. The ListView resets the colour for the next row by itself.
+    void ColorRow(ListViewRowEventArgs args)
+    {
+        var entry = items[args.Row];
+        bool isMarked = marked.Contains(entry.FullName);
+        if (!isMarked && entry is not FileInfo) return;
+
+        bool cursor = args.Row == list.SelectedItem;
+        var scheme = list.ColorScheme;
+        var usual = !cursor ? scheme.Normal : list.HasFocus ? scheme.Focus : scheme.HotNormal;
+        // Marked rows are red; other files are cyan. The cursor bar keeps its own colours.
+        if (!isMarked && cursor) return;
+        args.RowAttribute = new Terminal.Gui.Attribute(isMarked ? Color.Red : Color.Cyan, usual.Background);
+    }
+
+    // Same mode again -> reverse direction; new mode -> ascending.
+    public void SetSort(SortMode mode)
+    {
+        if (mode == Sort) Descending = !Descending;
+        else { Sort = mode; Descending = false; }
+        Reload();
+    }
+
+    // Reload keeps the cursor on the same file (useful after sort or copy), or moves it to `select`
+    // when a full path is given. When that file is gone (deleted, moved) the cursor keeps its row.
+    public void Reload(string? select = null)
+    {
+        if (Dir == "") return;   // no folder could be read at startup: there is nothing to read again
+        Load(Dir, select ?? Selected?.FullName, list.SelectedItem);
+    }
+
+    // Does the re-sort that a folder count had to skip while a worker ran. Called once the worker has ended.
+    public void CatchUp()
+    {
+        if (resort) Reload();
+    }
+
+    // Show another directory (used by the drive list).
+    public void ChangeDir(string dir) => Load(dir);
+
+    // Show the folder that contains `entry`, with the cursor on it (used by Find).
+    public void GoTo(FileSystemInfo entry)
+    {
+        if (System.IO.Path.GetDirectoryName(entry.FullName) is { } parent) Load(parent, entry.FullName);
+    }
+
+    // Space: count the size of the folder under the cursor in the background and show it
+    // in the size column. Pressing Space again recounts.
+    public void CalcSize()
+    {
+        if (Selected is not DirectoryInfo dir) return;
+        string path = dir.FullName;
+        if (dirSizes.TryGetValue(path, out var known) && known == null) return;   // already counting
+
+        var sizes = dirSizes;
+        var stop = sizeStop.Token;
+        sizes[path] = null;
+        list.SetNeedsDisplay();
+        Task.Run(() =>
+        {
+            long total = 0;
+            bool partial = false;
+            Exception? error = null;
+            // A link or junction is not followed, here as below it: it holds nothing itself.
+            try { total = dir.Attributes.HasFlag(FileAttributes.ReparsePoint) ? 0 : DirSize(dir, ref partial, stop); }
+            catch (OperationCanceledException) { return; }   // the panel left the folder: nobody wants the number
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+                                       or System.Security.SecurityException or OverflowException)
+            {
+                error = ex;
+            }
+            Application.MainLoop?.Invoke(() =>
+            {
+                if (error == null) sizes[path] = (total, partial); else sizes.Remove(path);
+                if (sizes != dirSizes) return;   // the panel has moved to another directory
+                // A new size changes the order when sorting by size; Reload keeps the cursor on its entry.
+                // Not while a worker runs: it is done when the command ends (a reload there, or CatchUp).
+                if (Sort != SortMode.Size) list.SetNeedsDisplay();
+                else if (Busy) { resort = true; list.SetNeedsDisplay(); }
+                else Reload();
+                if (error != null) MessageBox.ErrorQuery("Directory size", error.Message, "OK");
+            });
+        });
+    }
+
+    // Total size of all files below a folder. Links and junctions are not followed (CalcSize checks
+    // `dir` itself). A subfolder that
+    // cannot be read is left out and sets `partial`; only `dir` itself being unreadable is an error.
+    static long DirSize(DirectoryInfo dir, ref bool partial, CancellationToken stop)
+    {
+        long total = 0;
+        foreach (var e in dir.EnumerateFileSystemInfos())
+        {
+            stop.ThrowIfCancellationRequested();
+            if (e is FileInfo f) total = checked(total + f.Length);
+            else if (e is DirectoryInfo d && !d.Attributes.HasFlag(FileAttributes.ReparsePoint))
+            {
+                try { total = checked(total + DirSize(d, ref partial, stop)); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+                                           or System.Security.SecurityException)
+                {
+                    partial = true;
+                }
+            }
+        }
+        return total;
+    }
+
+    // Reads a directory on a worker thread, so a huge or slow (network) folder does not freeze the
+    // app. A read that takes longer than a moment gets a dialog with a Cancel button. A read cannot
+    // be interrupted, so Cancel (or Esc) only stops waiting: null is returned and the read is left to
+    // finish unseen. A folder that is gone (deleted or moved from the other panel) is replaced by
+    // the nearest parent left. Errors of the read are thrown here, on the UI thread.
+    static (DirectoryInfo Dir, DirectoryInfo[] Folders, FileInfo[] Files)? Read(string dir)
+    {
+        var read = Task.Run(() =>
+        {
+            var di = new DirectoryInfo(dir);
+            while (!di.Exists && di.Parent is { } up) di = up;
+            return (di, di.GetDirectories(), di.GetFiles());
+        });
+        if (Task.WaitAny(new Task[] { read }, 200) < 0)   // WaitAny, because Wait would throw the read's error wrapped
+        {
+            var dialog = new Dialog("Reading", 70, 7);
+            var cancel = new Button("Cancel");
+            cancel.Clicked += () => Application.RequestStop();
+            dialog.Add(new Label(dir) { AutoSize = false, X = 1, Y = 1, Width = Dim.Fill(1), Height = 1 });
+            dialog.AddButton(cancel);
+            // RequestStop closes whatever dialog is on top, so wait until it is this one.
+            object timer = Application.MainLoop.AddTimeout(TimeSpan.FromMilliseconds(100), _ =>
+            {
+                if (!read.IsCompleted || Application.Current != dialog) return true;
+                Application.RequestStop();
+                return false;
+            });
+            Application.Run(dialog);
+            Application.MainLoop.RemoveTimeout(timer);
+            if (!read.IsCompleted) return null;
+        }
+        return read.GetAwaiter().GetResult();
+    }
+
+    // `fallbackRow` is where the cursor goes when `selectPath` is not in the new listing.
+    // Returns false when the panel was left as it was: the folder could not be read (an error box
+    // says why, unless `quiet`), or the user cancelled a slow read.
+    bool Load(string dir, string? selectPath = null, int fallbackRow = 0, bool quiet = false)
+    {
+        try
+        {
+            if (Read(dir) is not var (di, folders, files)) return false;
+            if (!string.Equals(di.FullName, new DirectoryInfo(dir).FullName)) fallbackRow = 0;   // moved up to a parent
+            // Folders always stay above files (like Far); each group is sorted by the chosen mode.
+            var entries = Order(folders).Cast<FileSystemInfo>()
+                .Concat(Order(files)).ToList();
+            marked.IntersectWith(entries.Select(e => e.FullName));   // drop marks of entries that are gone
+            if (di.Parent != null) entries.Insert(0, di.Parent);
+
+            items = entries;
+            resort = false;
+            if (di.FullName != Dir)   // counted sizes survive a Reload, not a move
+            {
+                sizeStop.Cancel();   // counts still running for the old folder stop
+                sizeStop = new();
+                dirSizes = new();
+            }
+            Dir = di.FullName;
+            HasParent = di.Parent != null;
+            // A folder count that ends during Edit mode can reload this panel: the viewer keeps its
+            // title, and the new one is shown when it closes.
+            string title = $"[{Sort} {(Descending ? "↓" : "↑")}] {Dir}";
+            if (editMode == null) Title = title; else editModeTitle = title;
+            list.Source = new Rows(this);   // a fresh source also refreshes the type-to-search index
+
+            int idx = selectPath == null ? -1 : items.FindIndex(e => e.FullName == selectPath);
+            list.SelectedItem = idx >= 0 ? idx : Math.Clamp(fallbackRow, 0, Math.Max(items.Count - 1, 0));
+            list.EnsureSelectedItemVisible();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            if (!quiet) MessageBox.ErrorQuery("Error", ex.Message, "OK");
+            return false;
+        }
+    }
+
+    const int SizeWidth = 8;   // widest values are "1023.9 M" and ">1023.9M"
+
+    string DisplayName(int i) =>
+        i == 0 && HasParent ? ".." : items[i] is DirectoryInfo ? $"/{items[i].Name}/" : items[i].Name;
+
+    string SearchName(int i) => i == 0 && HasParent ? ".." : items[i].Name;
+
+    // One row fitted to the panel width: name (takes whatever is left) | size | date.
+    string Row(int i, int width)
+    {
+        var e = items[i];
+        bool up = i == 0 && HasParent;
+        // Narrow panels drop the time so the name keeps some room.
+        string dateFormat = width >= 56 ? "yyyy-MM-dd HH:mm" : "yyyy-MM-dd";
+        int dateWidth = dateFormat.Length;   // both formats print exactly as many characters as they have
+        string size = up ? "<UP>" : "<ERR>";
+        string date = "";
+        try
+        {
+            size = up ? "<UP>"
+                : e is FileInfo f ? Size(f.Length)
+                : !dirSizes.TryGetValue(e.FullName, out var counted) ? "<DIR>"
+                : counted is not var (bytes, partial) ? "..."
+                // Some subfolders could not be read: "more than", without the space so it still fits.
+                : partial ? ">" + Size(bytes).Replace(" ", "") : Size(bytes);
+            date = up ? "" : e.LastWriteTime.ToString(dateFormat);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            size = "<ERR>";
+        }
+
+        int nameWidth = Math.Max(width - SizeWidth - dateWidth - 3, 1);
+        char mark = marked.Contains(e.FullName) ? '*' : ' ';   // first column: marked entry
+        return $"{mark}{Fit(DisplayName(i), nameWidth)} {size,SizeWidth} {date.PadRight(dateWidth)}";
+    }
+
+    // Screen columns a character takes: 2 for wide ones (CJK, most emoji), 0 for combining marks.
+    static int Columns(System.Text.Rune r) => Math.Max(Rune.ColumnWidth((uint)r.Value), 0);
+
+    // Cuts (with "…") or pads `text` to exactly `width` screen columns, so the columns after the name
+    // line up whatever characters the name has.
+    static string Fit(string text, int width)
+    {
+        int used = text.EnumerateRunes().Sum(Columns);
+        if (used > width)
+        {
+            var cut = new System.Text.StringBuilder();
+            used = 1;   // the "…"
+            foreach (var r in text.EnumerateRunes())
+            {
+                if (used + Columns(r) > width) break;
+                cut.Append(r.ToString());
+                used += Columns(r);
+            }
+            text = cut + "…";
+        }
+        return text + new string(' ', Math.Max(width - used, 0));
+    }
+
+    // Like Fit, but cuts at the start (with "…"), so the end of a path, the file name, stays visible.
+    public static string FitEnd(string text, int width)
+    {
+        var runes = text.EnumerateRunes().ToList();
+        int used = runes.Sum(Columns);
+        if (used > width)
+        {
+            used = 1;   // the "…"
+            int from = runes.Count;
+            while (from > 0 && used + Columns(runes[from - 1]) <= width) used += Columns(runes[--from]);
+            text = "…" + string.Concat(runes.Skip(from));
+        }
+        return text + new string(' ', Math.Max(width - used, 0));
+    }
+
+    static string Size(long bytes)
+    {
+        string[] units = { "B", "K", "M", "G", "T" };
+        double value = bytes;
+        int u = 0;
+        while (value >= 1024 && u < units.Length - 1) { value /= 1024; u++; }
+        return u == 0 ? $"{bytes} B" : $"{value:0.0} {units[u]}";
+    }
+
+    // Draws the rows straight from `items` at paint time, so the columns always fit the current width.
+    class Rows(Panel panel) : IListDataSource
+    {
+        public int Count => panel.items.Count;
+        public int Length => 0;   // rows are fitted to the width, so there is nothing to scroll sideways
+        // ListView's built-in marking is not used; marks live in Panel.marked and are drawn by Row.
+        public bool IsMarked(int item) => false;
+        public void SetMark(int item, bool value) { }
+
+        // Used by the ListView for type-to-search.
+        public System.Collections.IList ToList() =>
+            Enumerable.Range(0, Count).Select(panel.SearchName).ToList();
+
+        public void Render(ListView container, ConsoleDriver driver, bool selected, int item, int col, int line, int width, int start = 0)
+        {
+            container.Move(col, line);
+            driver.AddStr(panel.Row(item, width));
+        }
+    }
+
+    IEnumerable<T> Order<T>(IEnumerable<T> src) where T : FileSystemInfo
+    {
+        IOrderedEnumerable<T> sorted = Sort switch
+        {
+            SortMode.Extension => By(src, e => e.Extension.ToLowerInvariant()),
+            // Metadata can fail to read (a link whose target is gone, outside Windows). Such an entry
+            // sorts as the oldest or smallest; its row shows <ERR>.
+            SortMode.Date      => By(src, e => Try(() => e.LastWriteTime, DateTime.MinValue)),
+            // Folders sort by their counted size (Space); not counted yet means 0.
+            SortMode.Size      => By(src, e => e is FileInfo f ? Try(() => f.Length, 0L) : dirSizes.GetValueOrDefault(e.FullName)?.Bytes ?? 0L),
+            _                  => By(src, e => e.Name.ToLowerInvariant()),
+        };
+        // Tie-breaker: equal keys are always listed A→Z by name.
+        return sorted.ThenBy(e => e.Name, StringComparer.OrdinalIgnoreCase);
+    }
+
+    // `read`, or `fallback` when the entry's metadata cannot be read (the errors Row shows as <ERR>).
+    static T Try<T>(Func<T> read, T fallback)
+    {
+        try { return read(); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            return fallback;
+        }
+    }
+
+    IOrderedEnumerable<T> By<T, TKey>(IEnumerable<T> src, Func<T, TKey> key) =>
+        Descending ? src.OrderByDescending(key) : src.OrderBy(key);
+
+    void Open()
+    {
+        var item = items.ElementAtOrDefault(list.SelectedItem);
+        if (item is DirectoryInfo d)
+        {
+            bool goingUp = list.SelectedItem == 0 && HasParent;
+            // When going up via "..", put the cursor on the folder we just left.
+            Load(d.FullName, goingUp ? Dir : null);
+        }
+        else if (item is FileInfo f)
+        {
+            // Fails when the file is gone, has no handler, or an elevation prompt is declined.
+            try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(f.FullName) { UseShellExecute = true })?.Dispose(); }
+            catch (Exception ex) { MessageBox.ErrorQuery("Error", ex.Message, "OK"); }
+        }
+    }
+
+    sealed class SpaceKeyListView(Action onSpace) : TypeSearchListView
+    {
+        public override bool ProcessKey(KeyEvent keyEvent)
+        {
+            // ListView otherwise consumes Space as type-to-search input.
+            if (keyEvent.Key == Key.Space)
+            {
+                onSpace();
+                return true;
+            }
+            return base.ProcessKey(keyEvent);
+        }
+    }
+}
+
+// A ListView whose type-to-search works whatever the lock keys are. Terminal.Gui ignores a typed
+// character while NumLock, CapsLock or ScrollLock is on, so the lock flags are dropped from the key
+// before the ListView sees it. The key itself and Shift/Ctrl/Alt are passed on unchanged.
+class TypeSearchListView : ListView
+{
+    public TypeSearchListView() { }
+    public TypeSearchListView(System.Collections.IList source) : base(source) { }
+    public TypeSearchListView(IListDataSource source) : base(source) { }
+
+    public override bool ProcessKey(KeyEvent keyEvent)
+    {
+        if (keyEvent.IsCapslock || keyEvent.IsNumlock || keyEvent.IsScrolllock)
+            keyEvent = new KeyEvent(keyEvent.Key, new KeyModifiers
+            {
+                Shift = keyEvent.IsShift, Ctrl = keyEvent.IsCtrl, Alt = keyEvent.IsAlt,
+            });
+        return base.ProcessKey(keyEvent);
+    }
+}
+
+class EditModeText : TextView
+{
+    readonly Action close;
+    string saved;   // Content as loaded or last saved
+    readonly Syntax? syntax;
+
+    // Syntax colours. TextView asks for the colour of each cell in turn (idx rises along a line), so the
+    // line is tokenized once per pass and the result kept. Colouring is per line: a block comment or
+    // string that spans lines is not carried over. Painting must not throw, so any error means plain text.
+    char[] lineChars = Array.Empty<char>();
+    Color?[] lineColors = Array.Empty<Color?>();
+    List<Rune>? lineRef;
+    int lastIdx;
+
+    protected override void SetNormalColor(List<Rune> line, int idx)
+    {
+        base.SetNormalColor(line, idx);
+        Paint(line, idx, ColorScheme.Normal.Background);
+    }
+
+    protected override void SetReadOnlyColor(List<Rune> line, int idx)
+    {
+        base.SetReadOnlyColor(line, idx);
+        Paint(line, idx, ColorScheme.Focus.Background);
+    }
+
+    void Paint(List<Rune> line, int idx, Color background)
+    {
+        if (syntax == null) return;
+        try
+        {
+            if (!ReferenceEquals(line, lineRef) || idx <= lastIdx || line.Count != lineChars.Length
+                || idx >= line.Count || lineChars[idx] != Ch(line[idx]))
+            {
+                lineChars = new char[line.Count];
+                for (int i = 0; i < lineChars.Length; i++) lineChars[i] = Ch(line[i]);
+                lineColors = syntax.Tokenize(lineChars);
+                lineRef = line;
+            }
+            lastIdx = idx;
+            if (idx < lineColors.Length && lineColors[idx] is { } color)
+                Driver.SetAttribute(new Terminal.Gui.Attribute(color, background));
+        }
+        catch { }
+    }
+
+    static char Ch(Rune r) => r.Value < 0x10000 ? (char)r.Value : '�';
+
+    public EditModeText(string text, Action close, string extension)
+    {
+        syntax = Syntax.For(extension);
+        Text = text;
+        this.close = close;
+        saved = Content;
+        Faithful = saved == Normalize(text);
+    }
+
+    // TextView joins lines with the platform's line ending whatever the text had; \n is used here.
+    public string Content => Normalize(Text.ToString() ?? "");
+    // False when TextView did not keep the text as given (it mishandles a lone \r, for one).
+    public bool Faithful { get; }
+    public bool Dirty => Content != saved;
+    public void MarkSaved(string content) => saved = content;
+    static string Normalize(string text) => text.Replace("\r\n", "\n");
+
+    public override bool ProcessKey(KeyEvent keyEvent)
+    {
+        if (keyEvent.Key == Key.Esc)
+        {
+            close();
+            return true;
+        }
+        return base.ProcessKey(keyEvent);
+    }
+}
+
+// Rules for colouring one kind of file, chosen by its extension. Plain text has none.
+class Syntax
+{
+    string? comment;        // Line comment prefix
+    bool blockComments;     // /* ... */ on one line
+    bool tags;              // <...> markup
+    string quotes = "\"'";
+    HashSet<string> words = new();
+
+    static Syntax Make(string? comment, string keywords, bool block = false, bool tags = false,
+        string quotes = "\"'", bool ignoreCase = false) => new()
+    {
+        comment = comment, blockComments = block, tags = tags, quotes = quotes,
+        words = new HashSet<string>(keywords.Split(' ', StringSplitOptions.RemoveEmptyEntries),
+            ignoreCase ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal),
+    };
+
+    const string CKeys = "abstract as async await base bool break byte case catch char checked class const continue decimal default delegate do double else enum event explicit extern false finally fixed float for foreach goto if implicit in int interface internal is lock long namespace new null object operator out override params private protected public readonly record ref return sbyte sealed short sizeof static string struct switch this throw true try typeof uint ulong unchecked unsafe ushort using var virtual void volatile while yield get set init where when with";
+    const string JsKeys = "async await break case catch class const continue debugger default delete do else enum export extends false finally for from function if import in instanceof interface let new null of private protected public readonly return static super switch this throw true try type typeof undefined var void while with yield";
+    const string GoRustKeys = "as async await break case chan const continue crate default defer else enum extern false fn for func go if impl import in interface let loop map match mod move mut package pub range ref return select self static struct switch trait true type unsafe use var where while";
+    const string JavaKeys = "abstract boolean break byte case catch char class const continue default do double else enum extends false final finally float for if implements import instanceof int interface long new null package private protected public return short static super switch this throw throws true try void volatile while";
+    const string CppKeys = "auto bool break case catch char class const constexpr continue default delete do double else enum extern false float for friend goto if inline int long namespace new nullptr operator private protected public register return short signed sizeof static struct switch template this throw true try typedef typename union unsigned using virtual void volatile while";
+    const string PyKeys = "False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield self";
+    const string ShKeys = "if then else elif fi for while until do done case esac in function return exit local export set unset echo cd source true false";
+    const string PsKeys = "begin break catch class continue data do dynamicparam else elseif end exit filter finally for foreach from function if in param process return switch throw trap try until using var while $true $false $null";
+    const string SqlKeys = "select from where insert into values update set delete create alter drop table index view join inner left right outer full on group by order having limit offset union all distinct as and or not null is in like between exists case when then else end primary key foreign references default";
+    const string JsonKeys = "true false null";
+    const string YamlKeys = "true false null yes no on off";
+
+    static readonly Dictionary<string, Syntax> map = Build();
+
+    static Dictionary<string, Syntax> Build()
+    {
+        var d = new Dictionary<string, Syntax>(StringComparer.OrdinalIgnoreCase);
+        void Add(string exts, Syntax s) { foreach (var e in exts.Split(' ')) d["." + e] = s; }
+        Add("cs csx", Make("//", CKeys, block: true));
+        Add("js jsx mjs cjs ts tsx", Make("//", JsKeys, block: true, quotes: "\"'`"));
+        Add("go rs", Make("//", GoRustKeys, block: true, quotes: "\"'`"));
+        Add("java kt", Make("//", JavaKeys, block: true));
+        Add("c h cpp hpp cc cxx", Make("//", CppKeys, block: true));
+        Add("css scss", Make(null, "", block: true));
+        Add("py", Make("#", PyKeys));
+        Add("sh bash zsh", Make("#", ShKeys));
+        Add("ps1 psm1", Make("#", PsKeys, ignoreCase: true));
+        Add("yml yaml toml ini conf", Make("#", YamlKeys, ignoreCase: true));
+        Add("sql", Make("--", SqlKeys, ignoreCase: true));
+        Add("json jsonc", Make("//", JsonKeys, quotes: "\""));
+        Add("xml html htm xaml csproj props targets config svg", Make(null, "", tags: true));
+        return d;
+    }
+
+    public static Syntax? For(string extension) => map.GetValueOrDefault(extension);
+
+    static readonly Color KeywordColor = Color.Cyan, CommentColor = Color.Green, StringColor = Color.Brown,
+        NumberColor = Color.Magenta, TagColor = Color.Cyan;
+
+    // One colour per character of the line, null for the normal colour.
+    public Color?[] Tokenize(char[] s)
+    {
+        var colors = new Color?[s.Length];
+        string text = new(s);
+        bool inTag = false;
+        int i = 0;
+        while (i < s.Length)
+        {
+            char c = s[i];
+            if (comment != null && string.CompareOrdinal(text, i, comment, 0, comment.Length) == 0)
+            {
+                Array.Fill(colors, CommentColor, i, s.Length - i);
+                break;
+            }
+            if (blockComments && string.CompareOrdinal(text, i, "/*", 0, 2) == 0)
+            {
+                int end = text.IndexOf("*/", i + 2, StringComparison.Ordinal);
+                end = end < 0 ? s.Length : end + 2;
+                Array.Fill(colors, CommentColor, i, end - i);
+                i = end;
+                continue;
+            }
+            if (tags && !inTag && string.CompareOrdinal(text, i, "<!--", 0, 4) == 0)
+            {
+                int end = text.IndexOf("-->", i + 4, StringComparison.Ordinal);
+                end = end < 0 ? s.Length : end + 3;
+                Array.Fill(colors, CommentColor, i, end - i);
+                i = end;
+                continue;
+            }
+            if (quotes.Contains(c) && (!tags || inTag))
+            {
+                int j = i + 1;
+                while (j < s.Length && s[j] != c) j += s[j] == '\\' ? 2 : 1;
+                j = Math.Min(j + 1, s.Length);
+                Array.Fill(colors, StringColor, i, j - i);
+                i = j;
+                continue;
+            }
+            if (tags)
+            {
+                if (c == '<') inTag = true;
+                if (inTag) colors[i] = TagColor;
+                if (c == '>') inTag = false;
+                i++;
+                continue;
+            }
+            if (char.IsDigit(c) && (i == 0 || !(char.IsLetterOrDigit(s[i - 1]) || s[i - 1] == '_')))
+            {
+                int j = i;
+                while (j < s.Length && (char.IsLetterOrDigit(s[j]) || s[j] == '.' || s[j] == '_')) j++;
+                Array.Fill(colors, NumberColor, i, j - i);
+                i = j;
+                continue;
+            }
+            if (char.IsLetter(c) || c == '_' || c == '$')
+            {
+                int j = i + 1;
+                while (j < s.Length && (char.IsLetterOrDigit(s[j]) || s[j] == '_')) j++;
+                if (words.Contains(text.Substring(i, j - i))) Array.Fill(colors, KeywordColor, i, j - i);
+                i = j;
+                continue;
+            }
+            i++;
+        }
+        return colors;
+    }
+}
+
+// Linux and macOS: makes Ctrl/Alt/Shift with the arrows, Home, End, PgUp and PgDn reach the app.
+// Terminal.Gui v1's curses driver expects these keys as fixed ncurses codes (Ctrl+Left = 545, and so
+// on), but ncurses numbers them at run time from the terminfo entry, and the numbers differ between
+// ncurses versions and TERM values: ncurses 6.6 with xterm-256color gives Ctrl+Left 554. With the
+// wrong code the key arrives as an unknown one, so Ctrl+Left/Right did nothing. define_key binds each
+// xterm sequence to the code Terminal.Gui expects. Any failure leaves the keys as they were.
+static class CursesKeys
+{
+    delegate int DefineKey(string sequence, int code);
+
+    public static void Fix()
+    {
+        if (OperatingSystem.IsWindows() || Application.Driver?.GetType().Name != "CursesDriver") return;
+        try
+        {
+            // The same library Terminal.Gui loaded, so the same ncurses screen.
+            string[] names = OperatingSystem.IsMacOS()
+                ? new[] { "libncurses.dylib" }
+                : new[] { "libncursesw.so.6", "libncursesw.so.5" };
+            IntPtr lib = IntPtr.Zero;
+            foreach (var name in names)
+                if (System.Runtime.InteropServices.NativeLibrary.TryLoad(name, out lib)) break;
+            if (lib == IntPtr.Zero) return;
+            var define = System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<DefineKey>(
+                System.Runtime.InteropServices.NativeLibrary.GetExport(lib, "define_key"));
+
+            // xterm modifier parameter: 3 Alt, 4 Shift+Alt, 5 Ctrl, 6 Shift+Ctrl, 7 Ctrl+Alt.
+            // Codes from Terminal.Gui's Unix.Terminal.Curses constants; 0 where it has none.
+            //             Alt  Sh+Alt Ctrl Sh+Ctrl Ctrl+Alt
+            Bind(define, "\x1b[1;{0}D", 543, 544, 545, 546, 0);     // Left
+            Bind(define, "\x1b[1;{0}C", 558, 559, 560, 561, 0);     // Right
+            Bind(define, "\x1b[1;{0}A", 564, 565, 566, 567, 0);     // Up
+            Bind(define, "\x1b[1;{0}B", 523, 524, 525, 526, 0);     // Down
+            Bind(define, "\x1b[1;{0}H", 533, 534, 535, 536, 537);   // Home
+            Bind(define, "\x1b[1;{0}F", 528, 529, 530, 531, 532);   // End
+            Bind(define, "\x1b[5;{0}~", 553, 554, 555, 556, 557);   // PgUp
+            Bind(define, "\x1b[6;{0}~", 548, 549, 550, 551, 552);   // PgDn
+        }
+        catch { }
+    }
+
+    static void Bind(DefineKey define, string format, params int[] codes)
+    {
+        for (int i = 0; i < codes.Length; i++)
+            if (codes[i] != 0) define(string.Format(format, i + 3), codes[i]);
+    }
+}
+
+// Windows calls needed by Remove.
+static class Native
+{
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    static extern IntPtr GetConsoleWindow();
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern IntPtr GetAncestor(IntPtr window, uint which);
+
+    // The window the app is shown in. Under Windows Terminal the console window is a hidden one owned
+    // by the terminal's window, so its root owner (GA_ROOTOWNER) is taken; the classic console is its own.
+    public static IntPtr TerminalWindow() => GetAncestor(GetConsoleWindow(), 3);
+
+    // The shell's file operation, used by Remove to recycle. SHFILEOPSTRUCTW: this layout is the
+    // 64-bit one (32-bit Windows packs the structure differently).
+    public const uint Delete = 3;                     // FO_DELETE
+    public const ushort Silent = 0x0004;              // FOF_SILENT: no progress window
+    public const ushort NoConfirmation = 0x0010;      // FOF_NOCONFIRMATION: the app has asked already
+    public const ushort AllowUndo = 0x0040;           // FOF_ALLOWUNDO: to the Recycle Bin, when possible
+    public const ushort NoConnectedElements = 0x2000; // FOF_NO_CONNECTED_ELEMENTS: only the entry named
+    public const ushort WantNukeWarning = 0x4000;     // FOF_WANTNUKEWARNING: ask before deleting for good
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential,
+        CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    public struct FileOp
+    {
+        public IntPtr Owner;
+        public uint Function;
+        public string From;
+        public string? To;
+        public ushort Flags;
+        [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+        public bool Aborted;
+        public IntPtr NameMappings;
+        public string? ProgressTitle;
+    }
+
+    [System.Runtime.InteropServices.DllImport("shell32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    public static extern int SHFileOperation(ref FileOp op);
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr security,
+                                     uint disposition, uint flags, IntPtr template);
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    static extern uint GetFinalPathNameByHandleW(IntPtr file, char[] buffer, uint length, uint flags);
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+    static extern bool CloseHandle(IntPtr handle);
+
+    // The path of an existing folder as the system itself names it: links, junctions, subst drives and
+    // mapped drives are all resolved, so two ways to the same folder give the same text. Null when it
+    // cannot be opened.
+    public static string? FinalPath(string folder)
+    {
+        IntPtr handle = Open(folder);
+        if (handle == new IntPtr(-1)) return null;
+        try
+        {
+            var buffer = new char[1024];
+            uint length = GetFinalPathNameByHandleW(handle, buffer, (uint)buffer.Length, 0);
+            if (length > buffer.Length)
+            {
+                buffer = new char[length];
+                length = GetFinalPathNameByHandleW(handle, buffer, (uint)buffer.Length, 0);
+            }
+            if (length == 0 || length > buffer.Length) return null;
+            string path = new string(buffer, 0, (int)length);
+            return path.StartsWith(@"\\?\UNC\") ? @"\\" + path[8..]
+                 : path.StartsWith(@"\\?\") ? path[4..]
+                 : path;
+        }
+        finally { CloseHandle(handle); }
+    }
+
+    // .NET adds this prefix to long paths by itself; a direct call has to do it, or the system
+    // refuses a path of 260 characters or more.
+    static string Long(string path) =>
+        path.Length < 248 || path.StartsWith(@"\\?\") ? path
+        : path.StartsWith(@"\\") ? @"\\?\UNC\" + path[2..]
+        : @"\\?\" + path;
+
+    // Opens a file or folder without reading it (links are followed). new IntPtr(-1) when it cannot be opened.
+    static IntPtr Open(string path)
+    {
+        const uint ShareAll = 7, OpenExisting = 3, BackupSemantics = 0x02000000;   // BackupSemantics: lets a folder be opened
+        return CreateFileW(Long(path), 0, ShareAll, IntPtr.Zero, OpenExisting, BackupSemantics, IntPtr.Zero);
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+    static extern bool GetFileInformationByHandle(IntPtr file, [System.Runtime.InteropServices.Out] uint[] info);
+
+    // What an existing file or folder is, whatever path led to it: the serial number of its volume
+    // and its number on that volume. Equal for a local path and a share of this machine that names
+    // the same entry. Null when it cannot be opened.
+    public static (uint Volume, ulong File)? Identity(string path)
+    {
+        IntPtr handle = Open(path);
+        if (handle == new IntPtr(-1)) return null;
+        try
+        {
+            // BY_HANDLE_FILE_INFORMATION is 13 DWORDs: [7] volume serial, [11] and [12] file index high and low.
+            var info = new uint[13];
+            if (!GetFileInformationByHandle(handle, info)) return null;
+            return (info[7], (ulong)info[11] << 32 | info[12]);
+        }
+        finally { CloseHandle(handle); }
+    }
+
+    delegate uint Progress(long total, long done, long streamTotal, long streamDone, uint stream,
+                           uint reason, IntPtr from, IntPtr to, IntPtr data);
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+    static extern bool CopyFileExW(string from, string to, Progress progress, IntPtr data, IntPtr cancel, uint flags);
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+    static extern bool MoveFileWithProgressW(string from, string to, Progress progress, IntPtr data, uint flags);
+
+    // Copies or moves one file, replacing `to`: the calls File.Copy and File.Move make, but with a
+    // progress routine, so the work can stop inside a large file. The system calls `stop` after every
+    // chunk, on this thread; when it says true the unfinished destination is removed and
+    // OperationCanceledException is thrown. A move within one volume is a rename and is never cut short.
+    public static void CopyOrMove(string from, string to, bool move, Func<bool> stop)
+    {
+        const uint Continue = 0, Cancel = 1, ReplaceExisting = 1, CopyAllowed = 2;
+        const int Aborted = 1235;   // ERROR_REQUEST_ABORTED
+        Progress progress = (_, _, _, _, _, _, _, _, _) => stop() ? Cancel : Continue;
+        bool ok = move
+            ? MoveFileWithProgressW(Long(from), Long(to), progress, IntPtr.Zero, ReplaceExisting | CopyAllowed)
+            : CopyFileExW(Long(from), Long(to), progress, IntPtr.Zero, IntPtr.Zero, 0);
+        int error = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+        GC.KeepAlive(progress);   // the system holds the routine until the call returns
+        if (ok) return;
+        if (error == Aborted) throw new OperationCanceledException();
+        throw new IOException($"{System.IO.Path.GetFileName(from)}: {new System.ComponentModel.Win32Exception(error).Message}",
+                              unchecked((int)0x80070000 | error));
+    }
+}
+
+// The Find results: paths relative to the search root, drawn from a list that keeps growing while
+// the search runs (so Count is read live, and nothing is cached).
+class PathRows(List<FileSystemInfo> entries, string root) : IListDataSource
+{
+    public int Count => entries.Count;
+    public int Length => 0;   // rows are fitted to the width, so there is nothing to scroll sideways
+    public bool IsMarked(int item) => false;
+    public void SetMark(int item, bool value) { }
+    public System.Collections.IList ToList() => entries.Select(Text).ToList();
+
+    string Text(FileSystemInfo e)
+    {
+        string path = System.IO.Path.GetRelativePath(root, e.FullName);
+        return e is DirectoryInfo ? path + System.IO.Path.DirectorySeparatorChar : path;
+    }
+
+    public void Render(ListView container, ConsoleDriver driver, bool selected, int item, int col, int line, int width, int start = 0)
+    {
+        if (width <= 0) return;
+        container.Move(col, line);
+        // Too long: cut from the left, so the file name at the end stays visible.
+        driver.AddStr(Panel.FitEnd(Text(entries[item]), width));
+    }
+}
