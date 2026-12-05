@@ -866,6 +866,15 @@ void MirrorDir(Panel from, Panel to)
     active.SetFocus();
 }
 
+// Ctrl+U: swap the contents of the two panels. The focus moves with the content, so the folder the
+// user was working in stays the active one, now on the other side.
+void SwapPanels()
+{
+    bool rightWasActive = right.HasFocus;
+    if (Panel.Swap(left, right)) (rightWasActive ? left : right).SetFocus();
+    else (rightWasActive ? right : left).SetFocus();
+}
+
 // False while Edit mode is open. The editor has the focus then, and Active() is the panel that hosts it
 // and the listings are hidden, so a command would act on an entry the user cannot see. Every
 // command except Quit is switched off with this; the bar draws them as disabled.
@@ -889,6 +898,7 @@ status = new StatusBar(new StatusItem[] {
     new(Key.AltMask | Key.F1,   "~Alt+F1~ Drv", ChangeDrive, Browsing),
     new(Key.CtrlMask | Key.CursorRight, "~^→~ L→R", () => MirrorDir(left, right), Browsing),
     new(Key.CtrlMask | Key.CursorLeft,  "~^←~ R→L", () => MirrorDir(right, left), Browsing),
+    new(Key.CtrlMask | Key.U,           "~^U~ Swap", SwapPanels, Browsing),
     new(Key.F13,               "~Sort:~",   null),
     new(Key.CtrlMask | Key.F3, "~^F3~ Nm",   () => Active().SetSort(SortMode.Name), Browsing),
     new(Key.CtrlMask | Key.F4, "~^F4~ Ext",    () => Active().SetSort(SortMode.Extension), Browsing),
@@ -1123,6 +1133,41 @@ class Panel : FrameView
     public void CatchUp()
     {
         if (resort) Reload();
+    }
+
+    // What a panel shows, as far as Swap carries it over. Counted folder sizes are not carried:
+    // a count still running reports to the panel that started it.
+    record View(string Dir, SortMode Sort, bool Descending, string? Selected, int Row, int Top, string[] Marks);
+
+    View Snapshot() => new(Dir, Sort, Descending, Selected?.FullName, list.SelectedItem, list.TopItem, marked.ToArray());
+
+    // Shows `v` through Load. Returns false, with the panel as it was, when the folder cannot be read.
+    bool Show(View v)
+    {
+        var (sort, descending, marks) = (Sort, Descending, marked.ToArray());
+        Sort = v.Sort; Descending = v.Descending;
+        marked.Clear(); marked.UnionWith(v.Marks);   // Load drops the marks of entries that are gone
+        if (!Load(v.Dir, v.Selected, v.Row))
+        {
+            Sort = sort; Descending = descending;
+            marked.Clear(); marked.UnionWith(marks);
+            return false;
+        }
+        if (items.Count > 0) list.TopItem = Math.Clamp(v.Top, 0, items.Count - 1);
+        list.EnsureSelectedItemVisible();
+        return true;
+    }
+
+    // Ctrl+U: exchange folder, sort order, cursor, scroll position and marks between two panels.
+    // Returns false when it could not be done; both panels then show what they showed before.
+    public static bool Swap(Panel a, Panel b)
+    {
+        if (a.Dir == "" || b.Dir == "") return false;   // a panel with no readable folder has nothing to give
+        var (va, vb) = (a.Snapshot(), b.Snapshot());
+        if (!a.Show(vb)) return false;
+        if (b.Show(va)) return true;
+        a.Show(va);   // put `a` back; if even that fails, it keeps b's folder, which is still valid
+        return false;
     }
 
     // Show another directory (used by the drive list).

@@ -33,7 +33,7 @@ A Far/Norton-Commander-style two-panel console file manager. One C# project (`ne
 
 ## Panel rules
 
-- `Panel.Load` is the only place panel state changes. Navigation, `Reload`, `ChangeDir`, `GoTo` and `SetSort` all go through it.
+- `Panel.Load` is the only place panel state changes. Navigation, `Reload`, `ChangeDir`, `GoTo`, `SetSort` and `Swap` (Ctrl+U) all go through it. `Swap` sets sort and marks before `Load` and puts them back if it fails; it never carries counted folder sizes, since a running count reports to the panel that started it.
 - `Load` reads the directory through `Panel.Read`, on a worker thread behind a modal "Reading" dialog. Do no file-system work in `Load` itself, and keep sorting there: it reads UI-thread state. `Load` returns `false` when it left the panel as it was (an error, or the user cancelled a slow read).
 - Use `Panel.Selected` and `Panel.Targets` to get entries, never `items[list.SelectedItem]`. Row 0 is the `..` row when the directory has a parent, and it must never be marked, copied, moved, renamed or deleted.
 - Assign a new data source to refresh a `ListView`. Only a fresh `Source` rebuilds the type-to-search index. It also resets the cursor and scroll position, so restore them (see `Refresh` in `Find`).
@@ -59,6 +59,7 @@ A Far/Norton-Commander-style two-panel console file manager. One C# project (`ne
 - Nothing is overwritten silently. Copy and Move ask through `ConfirmOverwrite`; New file uses `FileMode.CreateNew`; Rename fails if the name is taken.
 - F4 opens the selected file for editing over both panels (it takes the active panel's frame, widened to the full width, and hides the other); F2 saves. There is no separate read-only viewer. A save keeps the file's encoding, BOM and line ending, goes through a temp file beside it (`WriteViewed`), and asks first if the file changed on disk. Unsaved changes are asked about on Esc and F10.
 - A file that cannot be saved back intact opens view-only, with the reason in the title (`ViewedFile.ViewOnlyReason`): a preview cut at 1,000,000 characters, a binary file, text that is not valid UTF-8, a file that mixes CRLF and bare LF line endings, or text `TextView` does not give back unchanged. Do not loosen these checks.
+- Edit mode colours text by extension through `Syntax` (`Syntax.For`); an unknown extension gets none. Colouring works one line at a time with no state carried between lines, so a multi-line construct (a `/* */` block, a Markdown fenced code block) is not tracked: in Markdown only the fence lines are coloured. `Tokenize` returns one colour per character of the line, and `EditModeText.Paint` swallows any exception so a bad rule cannot break drawing. Markdown (`md markdown mdx`) has its own rules in `TokenizeMarkdown`; keep `_` emphasis off inside words, so snake_case stays plain.
 - `PathIn` validates every name the user types, so a path can never leave the panel's directory.
 - Folder walks (`DirSize`, `FindIn`) do not follow links or junctions. `Transfer` copies a link by content and refuses one that leads back into what is being copied.
 - A cancelled run ends quietly: `OperationCanceledException` shows no error box.
