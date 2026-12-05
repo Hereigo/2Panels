@@ -1540,6 +1540,7 @@ class Syntax
     string? comment;        // Line comment prefix
     bool blockComments;     // /* ... */ on one line
     bool tags;              // <...> markup
+    bool markdown;          // Markdown: its own line rules, see TokenizeMarkdown
     string quotes = "\"'";
     HashSet<string> words = new();
 
@@ -1582,6 +1583,7 @@ class Syntax
         Add("sql", Make("--", SqlKeys, ignoreCase: true));
         Add("json jsonc", Make("//", JsonKeys, quotes: "\""));
         Add("xml html htm xaml csproj props targets config svg", Make(null, "", tags: true));
+        Add("md markdown mdx", new Syntax { markdown = true });
         return d;
     }
 
@@ -1593,6 +1595,7 @@ class Syntax
     // One colour per character of the line, null for the normal colour.
     public Color?[] Tokenize(char[] s)
     {
+        if (markdown) return TokenizeMarkdown(s);
         var colors = new Color?[s.Length];
         string text = new(s);
         bool inTag = false;
@@ -1653,6 +1656,101 @@ class Syntax
                 if (words.Contains(text.Substring(i, j - i))) Array.Fill(colors, KeywordColor, i, j - i);
                 i = j;
                 continue;
+            }
+            i++;
+        }
+        return colors;
+    }
+
+    static readonly Color MdHeading = Color.BrightYellow, MdCode = Color.Brown, MdQuote = Color.Green,
+        MdMarker = Color.Magenta, MdEmphasis = Color.White, MdLink = Color.Cyan, MdUrl = Color.BrightBlue;
+
+    // Markdown, one line at a time like the rest: a line inside a fenced code block is not known to be
+    // code, only the ``` fence lines themselves are coloured. Block rules (fence, heading, rule, quote)
+    // colour the whole line; otherwise a list marker is coloured and the line is scanned for inline code,
+    // emphasis and links.
+    static Color?[] TokenizeMarkdown(char[] s)
+    {
+        var colors = new Color?[s.Length];
+        string text = new(s);
+        int start = 0;
+        while (start < s.Length && (s[start] == ' ' || s[start] == '\t')) start++;
+        string rest = text[start..];
+        void Fill(Color c, int from, int to) => Array.Fill(colors, c, from, to - from);
+
+        if (rest.StartsWith("```") || rest.StartsWith("~~~")) { Fill(MdCode, start, s.Length); return colors; }
+        if (rest.StartsWith('#'))
+        {
+            int h = 0;
+            while (h < rest.Length && rest[h] == '#') h++;
+            if (h <= 6 && (h == rest.Length || rest[h] == ' ')) { Fill(MdHeading, start, s.Length); return colors; }
+        }
+        string bare = rest.Replace(" ", "").TrimEnd('\t');
+        if (bare.Length >= 3 && "-*_=".Contains(bare[0]) && bare.All(ch => ch == bare[0]))
+        {
+            Fill(MdMarker, start, s.Length);   // Horizontal rule or setext heading underline
+            return colors;
+        }
+        if (rest.StartsWith('>')) { Fill(MdQuote, start, s.Length); return colors; }
+
+        int i = start;
+        if (rest.Length >= 2 && "-*+".Contains(rest[0]) && rest[1] == ' ') i = start + 1;
+        else
+        {
+            int d = 0;
+            while (d < rest.Length && char.IsDigit(rest[d])) d++;
+            if (d > 0 && d < 10 && d + 1 < rest.Length && (rest[d] == '.' || rest[d] == ')') && rest[d + 1] == ' ')
+                i = start + d + 1;
+        }
+        if (i > start) Fill(MdMarker, start, i);
+
+        while (i < s.Length)
+        {
+            char c = s[i];
+            if (c == '\\') { i += 2; continue; }
+            if (c == '`')
+            {
+                int n = 0;
+                while (i + n < s.Length && s[i + n] == '`') n++;
+                int end = text.IndexOf(new string('`', n), i + n, StringComparison.Ordinal);
+                end = end < 0 ? s.Length : end + n;
+                Fill(MdCode, i, end);
+                i = end;
+                continue;
+            }
+            if ((c == '*' || c == '_') && (c == '*' || i == 0 || !char.IsLetterOrDigit(s[i - 1])))
+            {
+                int n = 0;
+                while (i + n < s.Length && s[i + n] == c && n < 3) n++;
+                string run = new(c, n);
+                int end = i + n < s.Length && s[i + n] != ' '
+                    ? text.IndexOf(run, i + n + 1, StringComparison.Ordinal) : -1;
+                // A closing '_' run must not sit inside a word (snake_case is not emphasis).
+                if (end > 0 && s[end - 1] != ' '
+                    && (c == '*' || end + n >= s.Length || !char.IsLetterOrDigit(s[end + n])))
+                {
+                    Fill(MdEmphasis, i, end + n);
+                    i = end + n;
+                    continue;
+                }
+                i += n;
+                continue;
+            }
+            if (c == '[' || (c == '!' && i + 1 < s.Length && s[i + 1] == '['))
+            {
+                int open = c == '[' ? i : i + 1;
+                int close = text.IndexOf(']', open + 1);
+                if (close > 0 && close + 1 < s.Length && s[close + 1] == '(')
+                {
+                    int paren = text.IndexOf(')', close + 2);
+                    if (paren > 0)
+                    {
+                        Fill(MdLink, i, close + 1);
+                        Fill(MdUrl, close + 1, paren + 1);
+                        i = paren + 1;
+                        continue;
+                    }
+                }
             }
             i++;
         }
