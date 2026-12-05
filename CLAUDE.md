@@ -4,15 +4,14 @@ A Far/Norton-Commander-style two-panel console file manager. One C# project (`ne
 
 ## Commands
 
-- Build: `dotnet build`. It must finish with 0 warnings and 0 errors.
-- Run: `dotnet run`. It starts a full-screen app that takes over the terminal (quit with F10), so it cannot be driven from a non-interactive shell. Never run it from the agent.
+- Build: `dotnet build`
+- Run: `dotnet run`. It starts a full-screen app that takes over the terminal (quit with F10) and cannot be driven from a non-interactive shell, so do not run it from the agent.
 - There are no tests and no lint or format configuration.
 
 ## Verifying a change
 
-1. Run `dotnet build` and fix every warning and error.
-2. Re-read the rules below that touch the area you changed (threading for anything in `RunInBackground`, panel rules for anything that loads or lists).
-3. Ask the user to check the behaviour in a real terminal, and say plainly that the app was not run.
+1. `dotnet build` must finish with 0 warnings and 0 errors.
+2. The app cannot be run from here, so ask the user to check the behaviour in a real terminal and say plainly that it was not run.
 
 ## Terminal.Gui is v1
 
@@ -24,7 +23,7 @@ A Far/Norton-Commander-style two-panel console file manager. One C# project (`ne
 ## Adding a command
 
 - A command is a local function in the top-level statements plus a `StatusItem` in the `StatusBar`. The status bar is the only key-binding table.
-- Top-level statements must come before all type declarations (a C# rule), so new local functions go above `enum SortMode`.
+- New local functions go above `enum SortMode`, the first type declaration (top-level statements must precede types).
 - Pass `Browsing` as the `StatusItem`'s `canExecute`, so the command is off while Edit mode is open. The editor has the focus then, and `Active()` is the panel that hosts it. Only Quit is exempt.
 - `StatusBar` swallows a key that matches any of its items, even a disabled one. That is why Edit mode swaps the whole bar for its own short one (Esc, F2 Save, F10) and `ExitEditMode` puts the old items back: otherwise Space, Del, Shift+Up or Ctrl+Left would never reach the editor.
 - Bind the Delete key as `Key.DeleteChar`. `Key.Delete` is code 127, which many terminals send for Backspace.
