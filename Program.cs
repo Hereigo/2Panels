@@ -28,7 +28,13 @@ try
     keys = KeyMap.Load(keyProblems);
     top = Application.Top;
 
-    left  = new Panel(Environment.CurrentDirectory)
+    // Linux/macOS: the shell's folder may have been deleted, and asking for it then throws. The home
+    // folder is used instead.
+    string startDir;
+    try { startDir = Environment.CurrentDirectory; }
+    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+    { startDir = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile); }
+    left  = new Panel(startDir)
         { X = 0, Y = 0, Width = Dim.Percent(50), Height = Dim.Fill(1) };
     right = new Panel(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile))
         { X = Pos.Right(left), Y = 0, Width = Dim.Fill(), Height = Dim.Fill(1) };
@@ -136,9 +142,17 @@ Exception? RunInBackground(string title, Action work)
             label.Text = room > 0 ? Panel.FitEnd(text, room) : text;
             return true;
         });
-        // Esc closes a dialog. While the work is still running that counts as Cancel, and the dialog comes
-        // back until the worker has stopped: the panels must not be reloaded under a running command.
-        do { Application.Run(dialog); cancel.Cancel(); } while (!task.IsCompleted);
+        // Esc (or Ctrl+Q) would close the dialog. While the work is still running that counts as Cancel,
+        // and the dialog stays until the worker has stopped: the panels must not be reloaded under a
+        // running command. It is run only once: Terminal.Gui disposes a dialog when its run ends, and
+        // running it again crashed the app.
+        dialog.Closing += e =>
+        {
+            if (task.IsCompleted) return;
+            cancel.Cancel();
+            e.Cancel = true;
+        };
+        Application.Run(dialog);
         Application.MainLoop.RemoveTimeout(timer);
         return error;
     }
@@ -555,11 +569,17 @@ bool Transfer(FileSystemInfo src, string dst, bool move, List<string>? parents =
         if (Directory.Exists(dst)) throw new IOException($"{dst} is a folder, not a file.");
         if (!ConfirmOverwrite(file, new FileInfo(dst))) return false;
         // Windows: the system's own copy, which can be cancelled in the middle of a large file (it
-        // then removes the unfinished destination). Elsewhere a file is copied in one uninterruptible call.
+        // then removes the unfinished destination). Elsewhere a move on one drive is a rename; any
+        // other transfer is copied in chunks (CopyInChunks), so Cancel works inside a large file too.
         if (OperatingSystem.IsWindows())
             Native.CopyOrMove(file.FullName, dst, move, () => cancelled.IsCancellationRequested);
-        else if (move) File.Move(file.FullName, dst, overwrite: true);   // works across drives
-        else File.Copy(file.FullName, dst, overwrite: true);
+        else if (move && string.Equals(Volume(file.FullName), Volume(dst), pathComparison))
+            File.Move(file.FullName, dst, overwrite: true);
+        else
+        {
+            CopyInChunks(file, dst);
+            if (move) file.Delete();
+        }
         return true;
     }
 
@@ -578,8 +598,12 @@ bool Transfer(FileSystemInfo src, string dst, bool move, List<string>? parents =
                 .OrderByDescending(mount => mount.Length).FirstOrDefault() ?? "/";
     }
     // Fast path: nothing to merge with and no drive to cross, so the folder moves as one piece.
-    // (A rename cannot cross drives; the entry-by-entry move below can.)
-    if (move && !Directory.Exists(dst) && string.Equals(Volume(dir.FullName), Volume(dst), pathComparison))
+    // (A rename cannot cross drives; the entry-by-entry move below can.) On Windows the roots as
+    // written must match too: Directory.Move refuses C:\ against a subst S:\ on the same volume, with
+    // an error the catch below does not know.
+    if (move && !Directory.Exists(dst) && string.Equals(Volume(dir.FullName), Volume(dst), pathComparison)
+        && (!OperatingSystem.IsWindows()
+            || string.Equals(System.IO.Path.GetPathRoot(dir.FullName), System.IO.Path.GetPathRoot(dst), pathComparison)))
     {
         try { Directory.Move(dir.FullName, dst); return true; }
         // A volume mounted in a folder can still look like the same drive (on Linux, a btrfs subvolume
@@ -607,6 +631,37 @@ bool Transfer(FileSystemInfo src, string dst, bool move, List<string>? parents =
     parents.RemoveAt(parents.Count - 1);
     if (move && complete) dir.Delete();   // not recursive: it goes only once everything inside has gone
     return complete;
+}
+
+// Linux/macOS: copies a file in chunks, calling Step between them so Cancel works inside a large file.
+// It is written to a temp file beside `dst` and renamed over it at the end, so a cancelled or failed
+// copy leaves an existing `dst` as it was. The mode and the modified time are copied, like File.Copy.
+void CopyInChunks(FileInfo file, string dst)
+{
+    string temp = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(dst) ?? "", $".{Guid.NewGuid():N}.tmp");
+    try
+    {
+        using (var input = new FileStream(file.FullName, FileMode.Open, FileAccess.Read, FileShare.Read, 1, FileOptions.SequentialScan))
+        using (var output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1))
+        {
+            var buffer = new byte[1 << 20];
+            int read;
+            while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+            {
+                Step(file);
+                output.Write(buffer, 0, read);
+            }
+        }
+        Step(file);   // last point where Cancel still leaves `dst` untouched
+        if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(temp, file.UnixFileMode);
+        File.SetLastWriteTimeUtc(temp, file.LastWriteTimeUtc);
+        File.Move(temp, dst, overwrite: true);
+    }
+    catch
+    {
+        try { File.Delete(temp); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        throw;
+    }
 }
 
 // Asks before replacing an existing file, showing the size and date of both files.
@@ -661,6 +716,9 @@ static string PathIn(string dir, string name)
     if (dir == "") throw new IOException("No folder is open in this panel.");
     if (name is "." or ".." || name.IndexOfAny(System.IO.Path.GetInvalidFileNameChars()) >= 0)
         throw new IOException($"\"{name}\" is not a valid name.");
+    // Windows drops a trailing dot or space without a word, so "notes." would become "notes".
+    if (OperatingSystem.IsWindows() && (name.EndsWith('.') || name.EndsWith(' ')))
+        throw new IOException($"\"{name}\": a name cannot end in a dot or a space on Windows.");
     return System.IO.Path.Combine(dir, name);
 }
 
@@ -877,7 +935,16 @@ void ChangeDrive()
 {
     var active = Active();     // remember before the dialog steals focus
     List<string> drives;
-    try { drives = DriveInfo.GetDrives().Where(d => d.IsReady).Select(d => d.Name).ToList(); }
+    // IsReady can block for a long time (a disconnected mapped drive) or for good (a stale "hard" NFS
+    // or CIFS mount), so every drive is asked on a worker, and one that has not answered within a
+    // moment is left out rather than freezing the app. Its worker is left to finish unseen.
+    try
+    {
+        var all = DriveInfo.GetDrives();
+        var ready = all.Select(d => Task.Run(() => d.IsReady)).ToArray();
+        Task.WaitAny(new[] { Task.WhenAll(ready) }, TimeSpan.FromSeconds(1.5));   // WaitAny: does not throw
+        drives = all.Where((d, i) => ready[i].IsCompletedSuccessfully && ready[i].Result).Select(d => d.Name).ToList();
+    }
     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
     {
         MessageBox.ErrorQuery("Error", ex.Message, "OK");
