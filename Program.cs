@@ -17,7 +17,7 @@ catch (Exception e) when (!OperatingSystem.IsWindows() && e.Message.Contains("Cu
 // Key bindings from the user's settings.json (see KeyMap). What was wrong in it is shown once the app runs.
 var keyProblems = new List<string>();
 KeyMap keys;
-bool vimMode = false;   // Vim keys in Edit mode, from settings.json (see Vim.Enabled)
+bool vimMode = false;   // Vim keys in Edit mode, from settings.json (see EditorSettings)
 Toplevel top;
 Panel left, right;
 // Init has taken over the terminal, and only Shutdown gives it back. The try around Application.Run
@@ -27,7 +27,7 @@ try
 {
     CursesKeys.Fix();   // Ctrl/Alt + arrows on Linux and macOS; see the class
     keys = KeyMap.Load(keyProblems);
-    vimMode = Vim.Enabled(keyProblems);
+    vimMode = EditorSettings.Load(keyProblems).Vim;
     top = Application.Top;
 
     // Linux/macOS: the shell's folder may have been deleted, and asking for it then throws. The home
@@ -2278,7 +2278,7 @@ class PathRows(List<FileSystemInfo> entries, string root) : IListDataSource
 // (%APPDATA%\2Panels on Windows, $XDG_CONFIG_HOME/2Panels or ~/.config/2Panels on Linux, the same
 // ~/.config/2Panels on macOS). Comments and trailing commas are allowed when it is read. Each part of
 // the app reads its own key in the object and leaves the others alone; so far there are "keys"
-// (see KeyMap) and "editor" ({ "vim": true } turns on Vim keys in Edit mode, see Vim). The app was called Panels before; a settings.json left in the old "Panels" folder
+// (see KeyMap) and "editor" (see EditorSettings). The app was called Panels before; a settings.json left in the old "Panels" folder
 // is copied over once, when the new one does not exist yet. The old file is kept.
 static class Settings
 {
@@ -2342,11 +2342,12 @@ static class Settings
         File.Move(temp, FilePath, overwrite: true);
     }
 
-    // Adds `entries` to the "keys" object of the existing file by inserting text right after its "{",
-    // so everything else in the file, comments and layout included, stays as the user wrote it. When
-    // the file has no "keys", the object is inserted at the start of the root. The result is parsed
-    // before it is saved; if it is not right, the file is left alone and this throws.
-    public static void AddKeys(IReadOnlyList<(string Id, string Value)> entries)
+    // Adds `entries` (a name and its value as JSON text) to the `section` object ("keys", "editor") of the
+    // existing file by inserting text right after its "{", so everything else in the file, comments and
+    // layout included, stays as the user wrote it. When the file has no such section, the object is
+    // inserted at the start of the root. The result is parsed before it is saved; if it is not right, the
+    // file is left alone and this throws.
+    public static void Add(string section, IReadOnlyList<(string Name, string Json)> entries)
     {
         if (FilePath == null || entries.Count == 0) return;
         byte[] bytes = File.ReadAllBytes(FilePath);
@@ -2354,10 +2355,10 @@ static class Settings
         var json = bytes.AsMemory(bom);
         string nl = json.Span.IndexOf("\r\n"u8) >= 0 ? "\r\n" : "\n";
 
-        var (at, inKeys, hasMembers) = FindKeys(json.Span);
+        var (at, inSection, hasMembers) = FindSection(json.Span, section);
         string Str(string s) => JsonSerializer.Serialize(s);
-        string members = string.Join(",", entries.Select(e => $"{nl}        {Str(e.Id)}: {Str(e.Value)}"));
-        string text = inKeys ? members : $"{nl}    \"keys\": {{{members}{nl}    }}";
+        string members = string.Join(",", entries.Select(e => $"{nl}        {Str(e.Name)}: {e.Json}"));
+        string text = inSection ? members : $"{nl}    {Str(section)}: {{{members}{nl}    }}";
         if (hasMembers) text += ",";
 
         int cut = bom + at;
@@ -2365,17 +2366,17 @@ static class Settings
 
         var options = new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true };
         if (JsonNode.Parse(result.AsSpan(bom), documentOptions: options) is not JsonObject { } check
-            || check["keys"] is not JsonObject keys || entries.Any(e => !keys.ContainsKey(e.Id)))
-            throw new InvalidDataException("adding the missing keys to the file went wrong; it was left as it was");
+            || check[section] is not JsonObject added || entries.Any(e => !added.ContainsKey(e.Name)))
+            throw new InvalidDataException($"adding the missing \"{section}\" settings to the file went wrong; it was left as it was");
 
         string temp = FilePath + ".tmp";
         File.WriteAllBytes(temp, result);
         File.Move(temp, FilePath, overwrite: true);
     }
 
-    // Where to insert in the file: just after the "{" of "keys" (inKeys), or of the root when there is
-    // no "keys". `hasMembers`: that object already has members, so the insert needs a comma after it.
-    static (int At, bool InKeys, bool HasMembers) FindKeys(ReadOnlySpan<byte> json)
+    // Where to insert in the file: just after the "{" of `section` (inSection), or of the root when there
+    // is no such section. `hasMembers`: that object already has members, so the insert needs a comma after it.
+    static (int At, bool InSection, bool HasMembers) FindSection(ReadOnlySpan<byte> json, string section)
     {
         var reader = new Utf8JsonReader(json, new JsonReaderOptions
             { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
@@ -2386,12 +2387,12 @@ static class Settings
         while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
         {
             rootHasMembers = true;
-            bool isKeys = reader.ValueTextEquals("keys"u8);
+            bool isSection = reader.ValueTextEquals(section);
             reader.Read();
-            if (isKeys)
+            if (isSection)
             {
                 if (reader.TokenType != JsonTokenType.StartObject)
-                    throw new InvalidDataException("\"keys\" is not a JSON object");
+                    throw new InvalidDataException($"\"{section}\" is not a JSON object");
                 int at = (int)reader.TokenStartIndex + 1;
                 reader.Read();
                 return (at, true, reader.TokenType != JsonTokenType.EndObject);
@@ -2399,6 +2400,64 @@ static class Settings
             reader.Skip();
         }
         return (rootAt, false, rootHasMembers);
+    }
+}
+
+// The "editor" object of settings.json, read the way KeyMap reads "keys": every option has its default
+// here, and one the file does not name is added to it with that default, so the file always lists them
+// all. Values already in the file are never rewritten; a bad one is reported at start-up and the
+// default is used.
+sealed class EditorSettings
+{
+    static readonly (string Name, bool Default)[] Options =
+    {
+        ("vim", false),   // Vim keys in Edit mode (see Vim)
+    };
+
+    readonly Dictionary<string, bool> values;
+    EditorSettings(Dictionary<string, bool> values) => this.values = values;
+
+    public bool Vim => values["vim"];
+
+    public static EditorSettings Load(List<string> problems)
+    {
+        var values = Options.ToDictionary(o => o.Name, o => o.Default);
+        JsonObject? read;
+        try { read = Settings.Read(); }
+        catch { return new EditorSettings(values); }   // KeyMap.Load has reported the file already
+        var root = read ?? new JsonObject();
+
+        if (root["editor"] is not JsonObject editor)
+        {
+            if (root["editor"] != null)
+            {
+                problems.Add("\"editor\" is not a JSON object.");
+                return new EditorSettings(values);
+            }
+            root["editor"] = editor = new JsonObject();
+        }
+
+        var missing = new List<(string Name, bool Value)>();
+        foreach (var (name, def) in Options)
+        {
+            if (!editor.ContainsKey(name)) missing.Add((name, def));
+            else if (editor[name] is JsonValue value && value.TryGetValue(out bool on)) values[name] = on;
+            else problems.Add($"editor.{name}: must be true or false.");
+        }
+
+        // As in KeyMap.Load: a new file is written whole, an existing one gets the text inserted.
+        if (missing.Count > 0)
+            try
+            {
+                if (read != null) Settings.Add("editor", missing.Select(m => (m.Name, m.Value ? "true" : "false")).ToList());
+                else
+                {
+                    foreach (var (name, value) in missing) editor[name] = value;
+                    Settings.Write(root);
+                }
+            }
+            catch (Exception e) { problems.Add($"Could not save the settings: {e.Message}"); }
+        return new EditorSettings(values);
     }
 }
 
@@ -2530,7 +2589,7 @@ sealed class KeyMap
         if (missing.Count > 0)
             try
             {
-                if (read != null) Settings.AddKeys(missing);
+                if (read != null) Settings.Add("keys", missing.Select(m => (m.Id, JsonSerializer.Serialize(m.Key))).ToList());
                 else
                 {
                     foreach (var (id, key) in missing) map[id] = key;

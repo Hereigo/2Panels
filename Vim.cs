@@ -1,8 +1,7 @@
 using System.Reflection;
-using System.Text.Json.Nodes;
 using Terminal.Gui;
 
-// Vim keys for Edit mode, on when settings.json has "editor": { "vim": true } (see Enabled). The editor
+// Vim keys for Edit mode, on when settings.json has "editor": { "vim": true } (see EditorSettings). The editor
 // opens in Normal mode; i a I A o O switch to Insert mode, where TextView types as usual, and Esc comes
 // back. Esc in Normal mode with nothing pending closes Edit mode, as without Vim.
 //   motions  h j k l  w b e  0 ^ $  gg G  Space  Ctrl+D Ctrl+U, arrows and paging keys; with a count (5j)
@@ -15,20 +14,6 @@ using Terminal.Gui;
 // Edits go through TextView's own operations so that u (TextView's undo) takes them back.
 sealed class Vim
 {
-    // Reads "editor": { "vim": ... } from settings.json; off when missing. Problems go to `problems`.
-    public static bool Enabled(List<string> problems)
-    {
-        JsonObject? root;
-        try { root = Settings.Read(); }
-        catch { return false; }   // KeyMap.Load has reported the file already
-        if (root?["editor"] is not { } editor) return false;
-        if (editor is not JsonObject settings) { problems.Add("\"editor\" is not a JSON object."); return false; }
-        if (settings["vim"] is not { } vim) return false;
-        if (vim is JsonValue value && value.TryGetValue(out bool on)) return on;
-        problems.Add("editor.vim: must be true or false.");
-        return false;
-    }
-
     readonly TextView view;
     readonly Func<KeyEvent, bool> raw;     // the key as TextView alone handles it
     readonly Func<string, string?> ex;    // runs w q q! wq x; returns a message to show, or null
