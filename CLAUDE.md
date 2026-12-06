@@ -1,6 +1,6 @@
-# Panels
+# 2Panels
 
-A Far/Norton-Commander-style two-panel console file manager. One C# project (`net10.0`, nullable enabled, see `Panels.csproj`), all code in `Program.cs`. The code is commented in detail; this file holds only the rules and pitfalls that are easy to miss when reading it. Do not repeat here what the code or git history already shows.
+A Far/Norton-Commander-style two-panel console file manager. One C# project (`net10.0`, nullable enabled, see `2Panels.csproj`), all code in `Program.cs`. The code is commented in detail; this file holds only the rules and pitfalls that are easy to miss when reading it. Do not repeat here what the code or git history already shows.
 
 ## Commands
 

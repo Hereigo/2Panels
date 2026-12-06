@@ -2057,23 +2057,35 @@ class PathRows(List<FileSystemInfo> entries, string root) : IListDataSource
 }
 
 // User settings, kept as one JSON object in settings.json under the user's config folder
-// (%APPDATA%\Panels on Windows, $XDG_CONFIG_HOME/Panels or ~/.config/Panels on Linux, the same
-// ~/.config/Panels on macOS). Comments and trailing commas are allowed when it is read. Each part of
+// (%APPDATA%\2Panels on Windows, $XDG_CONFIG_HOME/2Panels or ~/.config/2Panels on Linux, the same
+// ~/.config/2Panels on macOS). Comments and trailing commas are allowed when it is read. Each part of
 // the app reads its own key in the object and leaves the others alone; so far there is "keys"
-// (see KeyMap).
+// (see KeyMap). The app was called Panels before; a settings.json left in the old "Panels" folder
+// is copied over once, when the new one does not exist yet. The old file is kept.
 static class Settings
 {
+    static readonly string? ConfigDir =
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData,
+                                  Environment.SpecialFolderOption.DoNotVerify) is { Length: > 0 } dir ? dir : null;
+
     // Null when the system names no config folder (no home directory): then nothing is read or saved.
     public static string? FilePath { get; } =
-        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData,
-                                  Environment.SpecialFolderOption.DoNotVerify) is { Length: > 0 } dir
-            ? Path.Combine(dir, "Panels", "settings.json")
-            : null;
+        ConfigDir == null ? null : Path.Combine(ConfigDir, "2Panels", "settings.json");
+
+    // Where the settings were kept under the app's old name.
+    static readonly string? LegacyPath =
+        ConfigDir == null ? null : Path.Combine(ConfigDir, "Panels", "settings.json");
 
     // Null when there is no file yet. Throws when the file cannot be read or is not a JSON object.
     public static JsonObject? Read()
     {
-        if (FilePath == null || !File.Exists(FilePath)) return null;
+        if (FilePath == null) return null;
+        if (!File.Exists(FilePath) && LegacyPath != null && File.Exists(LegacyPath))
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
+            File.Copy(LegacyPath, FilePath);
+        }
+        if (!File.Exists(FilePath)) return null;
         var options = new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true };
         return JsonNode.Parse(File.ReadAllText(FilePath), documentOptions: options) as JsonObject
             ?? throw new InvalidDataException("the file does not hold a JSON object");

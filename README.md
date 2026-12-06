@@ -1,4 +1,4 @@
-# Panels
+# 2Panels
 
 A two-panel console file manager in the style of Far Manager and Norton Commander. It runs on Windows, Linux and macOS.
 
@@ -14,7 +14,7 @@ dotnet build
 dotnet run
 ```
 
-Panels takes over the whole terminal. Press F10 to quit.
+2Panels takes over the whole terminal. Press F10 to quit.
 
 ## Keys
 
