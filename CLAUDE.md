@@ -22,10 +22,11 @@ A Far/Norton-Commander-style two-panel console file manager. One C# project (`ne
 
 ## Adding a command
 
-- A command is a local function in the top-level statements plus a `StatusItem` in the `StatusBar`. The status bar is the only key-binding table.
+- A command is a local function in the top-level statements, an entry in `KeyMap.Commands` (id, default key, title, bar), and a `Command("<id>", ...)` item in the `StatusBar`. Never hard-code a key in a `StatusItem`: keys come from `KeyMap`, which the user can override in `settings.json` (see `Settings`).
+- `KeyMap.Load` adds missing ids to `settings.json` but never rewrites a value already there. A bad, disallowed (`KeyMap.Allowed`) or clashing key is reported at start-up; a clash on one bar resets every key to its default.
 - New local functions go above `enum SortMode`, the first type declaration (top-level statements must precede types).
-- Pass `Browsing` as the `StatusItem`'s `canExecute`, so the command is off while Edit mode is open. The editor has the focus then, and `Active()` is the panel that hosts it. Only Quit is exempt.
-- `StatusBar` swallows a key that matches any of its items, even a disabled one. That is why Edit mode swaps the whole bar for its own short one (Esc, F2 Save, F10) and `ExitEditMode` puts the old items back: otherwise Space, Del, Shift+Up or Ctrl+Left would never reach the editor.
+- Pass `Browsing` as the command's `canExecute`, so the command is off while Edit mode is open. The editor has the focus then, and `Active()` is the panel that hosts it. Only Quit is exempt.
+- `StatusBar` swallows a key that matches any of its items, even a disabled one. That is why Edit mode swaps the whole bar for its own short one (Esc Back, F2 Save, F10 Close: in Edit mode F10 closes the editor, not the app) and `ExitEditMode` puts the old items back: otherwise Space, Del, Shift+Up or Ctrl+Left would never reach the editor.
 - Bind the Delete key as `Key.DeleteChar`. `Key.Delete` is code 127, which many terminals send for Backspace.
 - Keep the order of the status bar: plain keys first (they fit in 80 columns), then Shift/Alt commands (fit in about 120), then Ctrl shortcuts. A narrow terminal clips the bar on the right.
 - Capture `Active()` and `Passive()` before opening a dialog. They are derived from `right.HasFocus`, and a modal dialog takes the focus. Call `active.SetFocus()` when the command ends.

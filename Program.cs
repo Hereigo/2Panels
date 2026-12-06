@@ -1,4 +1,6 @@
-﻿using Terminal.Gui;
+﻿using System.Text.Json;
+using System.Text.Json.Nodes;
+using Terminal.Gui;
 
 // Linux/macOS: the curses driver needs the native ncurses library, which some systems lack (the error
 // is "Error loading native library libncursesw.so.5"). Fall back to the managed NetDriver then.
@@ -13,6 +15,9 @@ catch (Exception e) when (!OperatingSystem.IsWindows() && e.Message.Contains("Cu
     Application.Init();
 }
 CursesKeys.Fix();   // Ctrl/Alt + arrows on Linux and macOS; see the class
+// Key bindings from the user's settings.json (see KeyMap). What was wrong in it is shown once the app runs.
+var keyProblems = new List<string>();
+var keys = KeyMap.Load(keyProblems);
 var top = Application.Top;
 
 var left  = new Panel(Environment.CurrentDirectory)
@@ -188,7 +193,24 @@ bool ExitEditMode(bool quitting = false)
     return true;
 }
 
-// F10: quit. Unsaved changes in Edit mode can keep the app open: see top.Closing below.
+// Open settings.json in Edit mode wherever the panels are. Load creates the file at start-up, so it is
+// missing only when that failed (the error was shown then). New key bindings take effect on restart.
+void EditSettings()
+{
+    string? path = Settings.FilePath;
+    if (path == null || !File.Exists(path))
+    {
+        MessageBox.ErrorQuery("Settings", path == null
+            ? "The system names no config folder, so there is no settings file."
+            : $"{path}\ndoes not exist.", "OK");
+        Active().SetFocus();
+        return;
+    }
+    EditMode(new FileInfo(path));
+}
+
+// F10 on the main bar: quit. In Edit mode F10 only closes the editor (see EditMode). Ctrl+Q quits
+// from there too, and unsaved changes can keep the app open: see top.Closing below.
 void Quit() => Application.RequestStop();
 
 // Reads at most a fixed preview so large files cannot consume unbounded memory. Runs on the worker.
@@ -250,12 +272,14 @@ ViewedFile ReadEditMode(FileInfo file)
 // F4: open the selected file for editing over both panels until Esc; F2 saves (SaveEditMode).
 // A file that could not be saved back as it is (cut short, binary, not valid in its encoding) opens
 // view-only, and the title says why.
-void EditMode()
+// `file`: the file to open, else the entry under the cursor in the active panel.
+void EditMode(FileInfo? file = null)
 {
     if (left.IsEditMode || right.IsEditMode) return;
     var active = Active();
     var passive = Passive();
-    if (active.Selected is not FileInfo file) return;
+    file ??= active.Selected as FileInfo;
+    if (file == null) return;
 
     ViewedFile? read = null;
     var error = RunInBackground("Edit", () => read = ReadEditMode(file));
@@ -281,8 +305,9 @@ void EditMode()
             browseItems = bar.Items;
             bar.Items = new StatusItem[] {
                 new(Key.Esc, "~Esc~ Back", () => ExitEditMode()),
-                new(Key.F2,  "~F2~ Save",  () => SaveEditMode(), () => Viewer()?.IsEditing == true),
-                new(Key.F10, "~F10~ Quit", Quit),
+                new(keys["EditSave"], keys.Label("EditSave"), () => SaveEditMode(), () => Viewer()?.IsEditing == true),
+                // The Quit key closes Edit mode here, like Esc; pressed again on the main bar it quits.
+                new(keys["Quit"], keys.Label("Quit", "Close"), () => ExitEditMode()),
             };
             bar.SetNeedsDisplay();
         }
@@ -882,33 +907,38 @@ bool Browsing() => !left.IsEditMode && !right.IsEditMode;
 
 // A narrow terminal clips the bar on the right, so the plain keys come first (they fit in 80 columns),
 // then the Shift/Alt commands (up to here fits in about 120), then reread and the sort shortcuts.
+// One status bar item: the command's key and label come from the key map, so settings.json can rebind it.
+StatusItem Command(string id, Action run, Func<bool>? canExecute = null) =>
+    new(keys[id], keys.Label(id), run, canExecute);
+
 status = new StatusBar(new StatusItem[] {
-    new(Key.Space,             "~Spc~ DSize", () => Active().CalcSize(), Browsing),
-    new(Key.F2,                "~F2~ Ren",  Rename, Browsing),
-    new(Key.F4,                "~F4~ Edt",    EditMode, Browsing),
-    new(Key.F5,                "~F5~ Cp",    Copy, Browsing),
-    new(Key.F6,                "~F6~ Mv",    Move, Browsing),
-    new(Key.F7,                "~F7~ Mkd",   NewFolder, Browsing),
-    new(Key.F10,               "~F10~ Qt",   Quit),
-    new(Key.ShiftMask | Key.F4, "~Sh+F4~ File",    NewFile, Browsing),
-    new(Key.ShiftMask | Key.CursorUp, "~Sh+↑~ Mark", () => Active().ToggleMark(moveDown: false), Browsing),
-    new(Key.ShiftMask | Key.CursorDown, "~Sh+↓~ Mark", () => Active().ToggleMark(moveDown: true), Browsing),
-    new(Key.CtrlMask | Key.A,           "~Ctl+A~ All",  () => Active().SelectAll(), Browsing),
-    new(Key.AltMask | Key.F7,   "~Alt+F7~ Find",  Find, Browsing),
-    new(Key.AltMask | Key.F1,   "~Alt+F1~ Drv", ChangeDrive, Browsing),
-    new(Key.CtrlMask | Key.CursorRight, "~^→~ L→R", () => MirrorDir(left, right), Browsing),
-    new(Key.CtrlMask | Key.CursorLeft,  "~^←~ R→L", () => MirrorDir(right, left), Browsing),
-    new(Key.CtrlMask | Key.U,           "~^U~ Swap", SwapPanels, Browsing),
+    Command("DirSize",     () => Active().CalcSize(), Browsing),
+    Command("Rename",      Rename, Browsing),
+    Command("Edit",        () => EditMode(), Browsing),
+    Command("Copy",        Copy, Browsing),
+    Command("Move",        Move, Browsing),
+    Command("NewFolder",   NewFolder, Browsing),
+    Command("Settings",    EditSettings, Browsing),
+    Command("Quit",        Quit),
+    Command("NewFile",     NewFile, Browsing),
+    Command("MarkUp",      () => Active().ToggleMark(moveDown: false), Browsing),
+    Command("MarkDown",    () => Active().ToggleMark(moveDown: true), Browsing),
+    Command("SelectAll",   () => Active().SelectAll(), Browsing),
+    Command("Find",        Find, Browsing),
+    Command("ChangeDrive", ChangeDrive, Browsing),
+    Command("LeftToRight", () => MirrorDir(left, right), Browsing),
+    Command("RightToLeft", () => MirrorDir(right, left), Browsing),
+    Command("SwapPanels",  SwapPanels, Browsing),
     new(Key.F13,               "~Sort:~",   null),
-    new(Key.CtrlMask | Key.F3, "~^F3~ Nm",   () => Active().SetSort(SortMode.Name), Browsing),
-    new(Key.CtrlMask | Key.F4, "~^F4~ Ext",    () => Active().SetSort(SortMode.Extension), Browsing),
-    new(Key.CtrlMask | Key.F5, "~^F5~ Dt",   () => Active().SetSort(SortMode.Date), Browsing),
-    new(Key.CtrlMask | Key.F6, "~^F6~ Sz",   () => Active().SetSort(SortMode.Size), Browsing),
+    Command("SortName",      () => Active().SetSort(SortMode.Name), Browsing),
+    Command("SortExtension", () => Active().SetSort(SortMode.Extension), Browsing),
+    Command("SortDate",      () => Active().SetSort(SortMode.Date), Browsing),
+    Command("SortSize",      () => Active().SetSort(SortMode.Size), Browsing),
     // Reread both panels, to pick up changes made outside the app.
-    new(Key.CtrlMask | Key.R,  "~^R~ Reload", () => { left.Reload(); right.Reload(); }, Browsing),
-    // The Delete key arrives as DeleteChar. Key.Delete is code 127, which many terminals send for
+    Command("Reload",      () => { left.Reload(); right.Reload(); }, Browsing),
+    // The default Delete key is DeleteChar. Key.Delete is code 127, which many terminals send for
     // Backspace, so binding it would make Backspace delete.
-    new(Key.DeleteChar,        "~Del~ Del",  Delete, Browsing),
+    Command("Delete",      Delete, Browsing),
 });
 
 // Black background like the panels instead of the default grey bar. The disabled items are dark grey.
@@ -926,6 +956,9 @@ status.ColorScheme = new ColorScheme
 top.Closing += e => { if (!ExitEditMode(quitting: true)) e.Cancel = true; };
 
 top.Add(left, right, status);
+if (keyProblems.Count > 0)
+    Application.MainLoop.Invoke(() => MessageBox.ErrorQuery("Settings",
+        $"{Settings.FilePath}\n\n{string.Join("\n", keyProblems)}", "OK"));
 // Shutdown restores the terminal, so it must run even when something throws.
 try { Application.Run(); }
 finally { Application.Shutdown(); }
@@ -2020,5 +2053,233 @@ class PathRows(List<FileSystemInfo> entries, string root) : IListDataSource
         container.Move(col, line);
         // Too long: cut from the left, so the file name at the end stays visible.
         driver.AddStr(Panel.FitEnd(Text(entries[item]), width));
+    }
+}
+
+// User settings, kept as one JSON object in settings.json under the user's config folder
+// (%APPDATA%\Panels on Windows, $XDG_CONFIG_HOME/Panels or ~/.config/Panels on Linux, the same
+// ~/.config/Panels on macOS). Comments and trailing commas are allowed when it is read. Each part of
+// the app reads its own key in the object and leaves the others alone; so far there is "keys"
+// (see KeyMap).
+static class Settings
+{
+    // Null when the system names no config folder (no home directory): then nothing is read or saved.
+    public static string? FilePath { get; } =
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData,
+                                  Environment.SpecialFolderOption.DoNotVerify) is { Length: > 0 } dir
+            ? Path.Combine(dir, "Panels", "settings.json")
+            : null;
+
+    // Null when there is no file yet. Throws when the file cannot be read or is not a JSON object.
+    public static JsonObject? Read()
+    {
+        if (FilePath == null || !File.Exists(FilePath)) return null;
+        var options = new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true };
+        return JsonNode.Parse(File.ReadAllText(FilePath), documentOptions: options) as JsonObject
+            ?? throw new InvalidDataException("the file does not hold a JSON object");
+    }
+
+    // Goes through a temp file beside it, so a failed write leaves the old file whole.
+    public static void Write(JsonObject root)
+    {
+        if (FilePath == null) return;
+        Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
+        string temp = FilePath + ".tmp";
+        File.WriteAllText(temp, root.ToJsonString(new JsonSerializerOptions
+            { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }));
+        File.Move(temp, FilePath, overwrite: true);
+    }
+}
+
+// The key of every command on the status bars. Defaults are below; settings.json can change them in
+// its "keys" object, which maps a command id to a key name such as "F5", "Ctrl+F3", "Shift+Up",
+// "Alt+F7", "Ctrl+Shift+D" or "Space". A command the file does not name keeps its default, and the
+// file is then saved with it added, so it always lists the whole map. Values already in the file are
+// never rewritten, so a typo stays there for the user to fix rather than being lost.
+// A bad name, a key that is not allowed (see Allowed) or one bound twice on the same bar is reported
+// at start-up; a bad entry keeps its default, and a clash puts every key back to its default.
+sealed class KeyMap
+{
+    // In status-bar order. Bars: B is the main bar, E the Edit mode bar (whose Esc Back is fixed).
+    // A key may be used once per bar. Quit is on both.
+    static readonly (string Id, Key Default, string Title, string Bars)[] Commands =
+    {
+        ("DirSize",       Key.Space,                     "DSize",  "B"),
+        ("Rename",        Key.F2,                        "Ren",    "B"),
+        ("Edit",          Key.F4,                        "Edt",    "B"),
+        ("Copy",          Key.F5,                        "Cp",     "B"),
+        ("Move",          Key.F6,                        "Mv",     "B"),
+        ("NewFolder",     Key.F7,                        "Mkd",    "B"),
+        ("Settings",      Key.F9,                        "Cfg",    "B"),
+        ("Quit",          Key.F10,                       "Qt",     "BE"),
+        ("NewFile",       Key.ShiftMask | Key.F4,        "File",   "B"),
+        ("MarkUp",        Key.ShiftMask | Key.CursorUp,  "Mark",   "B"),
+        ("MarkDown",      Key.ShiftMask | Key.CursorDown,"Mark",   "B"),
+        ("SelectAll",     Key.CtrlMask | Key.A,          "All",    "B"),
+        ("Find",          Key.AltMask | Key.F7,          "Find",   "B"),
+        ("ChangeDrive",   Key.AltMask | Key.F1,          "Drv",    "B"),
+        ("LeftToRight",   Key.CtrlMask | Key.CursorRight,"L→R",    "B"),
+        ("RightToLeft",   Key.CtrlMask | Key.CursorLeft, "R→L",    "B"),
+        ("SwapPanels",    Key.CtrlMask | Key.U,          "Swap",   "B"),
+        ("SortName",      Key.CtrlMask | Key.F3,         "Nm",     "B"),
+        ("SortExtension", Key.CtrlMask | Key.F4,         "Ext",    "B"),
+        ("SortDate",      Key.CtrlMask | Key.F5,         "Dt",     "B"),
+        ("SortSize",      Key.CtrlMask | Key.F6,         "Sz",     "B"),
+        ("Reload",        Key.CtrlMask | Key.R,          "Reload", "B"),
+        ("Delete",        Key.DeleteChar,                "Del",    "B"),
+        ("EditSave",      Key.F2,                        "Save",   "E"),
+    };
+
+    const Key Mods = Key.ShiftMask | Key.CtrlMask | Key.AltMask;
+
+    // Key names for the file, case-insensitive. The first name of a key is the one written.
+    static readonly List<(string Name, Key Key)> Names = BuildNames();
+
+    static List<(string, Key)> BuildNames()
+    {
+        var names = new List<(string, Key)>();
+        for (int i = 1; i <= 12; i++) names.Add(($"F{i}", Enum.Parse<Key>($"F{i}")));
+        for (char c = 'A'; c <= 'Z'; c++) names.Add((c.ToString(), Enum.Parse<Key>(c.ToString())));
+        for (char c = '0'; c <= '9'; c++) names.Add((c.ToString(), Enum.Parse<Key>($"D{c}")));
+        names.AddRange(new (string, Key)[] {
+            ("Space", Key.Space), ("Delete", Key.DeleteChar), ("Del", Key.DeleteChar),
+            ("Insert", Key.InsertChar), ("Ins", Key.InsertChar),
+            ("Up", Key.CursorUp), ("Down", Key.CursorDown), ("Left", Key.CursorLeft), ("Right", Key.CursorRight),
+            ("Home", Key.Home), ("End", Key.End),
+            ("PageUp", Key.PageUp), ("PgUp", Key.PageUp), ("PageDown", Key.PageDown), ("PgDn", Key.PageDown),
+            // Known only so they are refused by name rather than reported as unknown.
+            ("Esc", Key.Esc), ("Enter", Key.Enter), ("Tab", Key.Tab), ("Backspace", Key.Backspace),
+        });
+        return names;
+    }
+
+    readonly Dictionary<string, Key> keys;
+    KeyMap(Dictionary<string, Key> keys) => this.keys = keys;
+
+    public Key this[string id] => keys[id];
+
+    // The status bar text: the key between tildes (the bar's highlight), then the title.
+    // `title` replaces the command's own, for a key that does something else on another bar.
+    public string Label(string id, string? title = null) =>
+        $"~{Short(keys[id])}~ {title ?? Commands.First(c => c.Id == id).Title}";
+
+    // Reads the "keys" of settings.json and saves the file back when it lacked any command. What went
+    // wrong is added to `problems` for the caller to show; the map is usable either way.
+    public static KeyMap Load(List<string> problems)
+    {
+        var defaults = Commands.ToDictionary(c => c.Id, c => c.Default);
+        var keys = new Dictionary<string, Key>(defaults);
+
+        JsonObject? root;
+        try { root = Settings.Read() ?? new JsonObject(); }
+        catch (Exception e)
+        {
+            // Do not save over a file that could not be read: the user's settings would be lost.
+            problems.Add(e.Message);
+            return new KeyMap(keys);
+        }
+
+        if (root["keys"] is not JsonObject map)
+        {
+            if (root["keys"] != null)
+            {
+                problems.Add("\"keys\" is not a JSON object.");
+                return new KeyMap(keys);
+            }
+            root["keys"] = map = new JsonObject();
+        }
+
+        bool added = false;
+        foreach (var (id, def, _, bars) in Commands)
+        {
+            if (!map.ContainsKey(id)) { map[id] = Format(def); added = true; continue; }
+            if (map[id] is not JsonValue value || !value.TryGetValue(out string? text))
+                problems.Add($"{id}: the key must be a string such as \"Ctrl+F3\".");
+            else if (!TryParse(text, out var key))
+                problems.Add($"{id}: \"{text}\" is not a key name.");
+            else if (Allowed(key, editBar: bars.Contains('E')) is { } why)
+                problems.Add($"{id}: {text} {why}");
+            else
+                keys[id] = key;
+        }
+        foreach (var (id, _) in map)
+            if (!defaults.ContainsKey(id)) problems.Add($"\"{id}\" is not a command; it is ignored.");
+
+        // A key bound twice on one bar would run only the first command; use the defaults instead.
+        foreach (char bar in "BE")
+            foreach (var clash in Commands.Where(c => c.Bars.Contains(bar)).GroupBy(c => keys[c.Id]).Where(g => g.Count() > 1))
+            {
+                problems.Add($"{Format(clash.Key)} is bound to {string.Join(" and ", clash.Select(c => c.Id))}; all keys are back to their defaults.");
+                keys = new Dictionary<string, Key>(defaults);
+            }
+
+        if (added)
+            try { Settings.Write(root); }
+            catch (Exception e) { problems.Add($"Could not save the settings: {e.Message}"); }
+        return new KeyMap(keys);
+    }
+
+    // "Ctrl+Shift+F5": modifiers in any order, then one key name.
+    public static bool TryParse(string text, out Key key)
+    {
+        key = 0;
+        var parts = text.Split('+', StringSplitOptions.TrimEntries);
+        Key mods = 0;
+        foreach (var part in parts[..^1])
+            switch (part.ToLowerInvariant())
+            {
+                case "ctrl": case "control": mods |= Key.CtrlMask; break;
+                case "alt": mods |= Key.AltMask; break;
+                case "shift": mods |= Key.ShiftMask; break;
+                default: return false;
+            }
+        foreach (var (name, k) in Names)
+            if (string.Equals(name, parts[^1], StringComparison.OrdinalIgnoreCase)) { key = mods | k; return true; }
+        return false;
+    }
+
+    public static string Format(Key key)
+    {
+        string text = "";
+        if ((key & Key.CtrlMask) != 0) text += "Ctrl+";
+        if ((key & Key.AltMask) != 0) text += "Alt+";
+        if ((key & Key.ShiftMask) != 0) text += "Shift+";
+        Key bare = key & ~Mods;
+        return text + Names.First(n => n.Key == bare).Name;
+    }
+
+    // The short form the status bar shows: ^ for Ctrl, arrows as arrows.
+    static string Short(Key key)
+    {
+        string text = "";
+        if ((key & Key.CtrlMask) != 0) text += "^";
+        if ((key & Key.AltMask) != 0) text += "Alt+";
+        if ((key & Key.ShiftMask) != 0) text += "Sh+";
+        return text + (key & ~Mods) switch
+        {
+            Key.Space => "Spc", Key.DeleteChar => "Del", Key.InsertChar => "Ins",
+            Key.CursorUp => "↑", Key.CursorDown => "↓", Key.CursorLeft => "←", Key.CursorRight => "→",
+            Key.PageUp => "PgUp", Key.PageDown => "PgDn",
+            var bare => Names.First(n => n.Key == bare).Name,
+        };
+    }
+
+    // Null when `key` may be bound, else why not. Some keys belong to the panels or the editor: Enter
+    // opens, Tab switches panels, Esc leaves Edit mode, plain letters and digits start a type-to-search
+    // (and are typed in the editor), plain arrows and paging move the cursor. Ctrl+Q is Terminal.Gui's
+    // own quit key. A key on the Edit mode bar must not be one the editor types or moves with.
+    static bool IsFKey(Key bare) => Names.Any(n => n.Key == bare && n.Name.Length > 1 && n.Name[0] == 'F');
+
+    static string? Allowed(Key key, bool editBar)
+    {
+        Key bare = key & ~Mods;
+        if (key == (Key.CtrlMask | Key.Q)) return "is Terminal.Gui's own quit key.";
+        if (bare is Key.Esc or Key.Enter or Key.Tab or Key.Backspace) return "is used by the panels and the editor.";
+        if ((key & (Key.CtrlMask | Key.AltMask)) != 0 || IsFKey(bare)) return null;
+        if (editBar) return "would be typed in the editor; use an F key or add Ctrl or Alt.";
+        if (bare is Key.Space or Key.DeleteChar or Key.InsertChar) return null;
+        if ((key & Key.ShiftMask) != 0 && bare is Key.CursorUp or Key.CursorDown or Key.CursorLeft or Key.CursorRight
+            or Key.Home or Key.End or Key.PageUp or Key.PageDown) return null;
+        return "is needed for moving in or searching the panels; add Ctrl or Alt.";
     }
 }
