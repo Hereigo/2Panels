@@ -14,16 +14,30 @@ catch (Exception e) when (!OperatingSystem.IsWindows() && e.Message.Contains("Cu
     Application.UseSystemConsole = true;
     Application.Init();
 }
-CursesKeys.Fix();   // Ctrl/Alt + arrows on Linux and macOS; see the class
 // Key bindings from the user's settings.json (see KeyMap). What was wrong in it is shown once the app runs.
 var keyProblems = new List<string>();
-var keys = KeyMap.Load(keyProblems);
-var top = Application.Top;
+KeyMap keys;
+Toplevel top;
+Panel left, right;
+// Init has taken over the terminal, and only Shutdown gives it back. The try around Application.Run
+// at the end covers the app once it runs; this one covers start-up. (The variables are declared
+// above so the local functions below can use them.)
+try
+{
+    CursesKeys.Fix();   // Ctrl/Alt + arrows on Linux and macOS; see the class
+    keys = KeyMap.Load(keyProblems);
+    top = Application.Top;
 
-var left  = new Panel(Environment.CurrentDirectory)
-    { X = 0, Y = 0, Width = Dim.Percent(50), Height = Dim.Fill(1) };
-var right = new Panel(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile))
-    { X = Pos.Right(left), Y = 0, Width = Dim.Fill(), Height = Dim.Fill(1) };
+    left  = new Panel(Environment.CurrentDirectory)
+        { X = 0, Y = 0, Width = Dim.Percent(50), Height = Dim.Fill(1) };
+    right = new Panel(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile))
+        { X = Pos.Right(left), Y = 0, Width = Dim.Fill(), Height = Dim.Fill(1) };
+}
+catch
+{
+    Application.Shutdown();
+    throw;
+}
 
 Panel Active()  => right.HasFocus ? right : left;
 Panel Passive() => right.HasFocus ? left : right;
@@ -436,9 +450,19 @@ void Trash(FileSystemInfo item)
         {
             process.StandardInput.Close();
             var output = process.StandardOutput.ReadToEndAsync();   // drained, so a full pipe cannot block the tool
-            string complaint = process.StandardError.ReadToEnd().Trim();
+            var errors = process.StandardError.ReadToEndAsync();
+            // The tool can hang (an unresponsive gvfs or network mount), so wait in short steps and
+            // let Cancel kill it. No wait after Kill: a process stuck in the kernel may never exit,
+            // and the worker must end so the app can be closed.
+            while (!process.WaitForExit(100))
+            {
+                if (!cancelled.IsCancellationRequested) continue;
+                try { process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
+                throw new OperationCanceledException(cancelled);
+            }
+            process.WaitForExit();   // the int overload does not wait for the redirected output to close
+            string complaint = errors.Result.Trim();
             output.Wait();
-            process.WaitForExit();
             if (process.ExitCode == 0) return;
             throw new IOException(complaint == "" ? $"{item.Name}: {tool} failed with exit code {process.ExitCode}."
                                                   : $"{item.Name}: {complaint}");
@@ -978,12 +1002,15 @@ top.Closing += e =>
     if (!ExitEditMode(quitting: true)) e.Cancel = true;
 };
 
-top.Add(left, right, status);
-if (keyProblems.Count > 0)
-    Application.MainLoop.Invoke(() => MessageBox.ErrorQuery("Settings",
-        $"{Settings.FilePath}\n\n{string.Join("\n", keyProblems)}", "OK"));
 // Shutdown restores the terminal, so it must run even when something throws.
-try { Application.Run(); }
+try
+{
+    top.Add(left, right, status);
+    if (keyProblems.Count > 0)
+        Application.MainLoop.Invoke(() => MessageBox.ErrorQuery("Settings",
+            $"{Settings.FilePath}\n\n{string.Join("\n", keyProblems)}", "OK"));
+    Application.Run();
+}
 finally { Application.Shutdown(); }
 
 enum SortMode { Name, Extension, Date, Size }
@@ -2148,8 +2175,30 @@ static class Settings
         }
         if (!File.Exists(FilePath)) return null;
         var options = new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true };
-        return JsonNode.Parse(File.ReadAllText(FilePath), documentOptions: options) as JsonObject
+        string text = File.ReadAllText(FilePath);
+        // JsonNode parses a name given twice without complaint, then throws when the object is first
+        // read, far from any check. So the names are checked here, where errors are reported.
+        using (var document = JsonDocument.Parse(text, options)) RejectDuplicates(document.RootElement, "the file");
+        return JsonNode.Parse(text, documentOptions: options) as JsonObject
             ?? throw new InvalidDataException("the file does not hold a JSON object");
+    }
+
+    // Throws when an object in `element` names a member twice (say a key rebound on a new line
+    // without removing the old one). `where` names the object for the message.
+    static void RejectDuplicates(JsonElement element, string where)
+    {
+        if (element.ValueKind == JsonValueKind.Object)
+        {
+            var seen = new HashSet<string>(StringComparer.Ordinal);   // JsonObject compares names this way
+            foreach (var member in element.EnumerateObject())
+            {
+                if (!seen.Add(member.Name))
+                    throw new InvalidDataException($"\"{member.Name}\" appears twice in {where}; remove one.");
+                RejectDuplicates(member.Value, $"\"{member.Name}\"");
+            }
+        }
+        else if (element.ValueKind == JsonValueKind.Array)
+            foreach (var item in element.EnumerateArray()) RejectDuplicates(item, where);
     }
 
     // Goes through a temp file beside it, so a failed write leaves the old file whole.
