@@ -1185,13 +1185,19 @@ class Panel : FrameView
         editModeName = file.Name;
         editMode = new EditModeText(text, close, file.Extension)
         {
-            X = 0, Y = 0, Width = Dim.Fill(), Height = Dim.Fill(),
-            ReadOnly = true, WordWrap = false,
+            X = 0,
+            Y = 0,
+            Width = Dim.Fill(),
+            Height = Dim.Fill(),
+            ReadOnly = true,
+            WordWrap = false,
         };
         // Outside Windows, ask for a steady block cursor. The default visibility makes the curses
         // driver send DECSCUSR 0 ("terminal's default shape"), and some terminals (COSMIC terminal)
         // then show no cursor at all. Windows keeps its console default.
-        if (!OperatingSystem.IsWindows()) editMode.DesiredCursorVisibility = CursorVisibility.BoxFix;
+        //
+        // Commented out, due to this "fix" is a primary cause of the issue in COSMIC terminal
+        //if (!OperatingSystem.IsWindows()) editMode.DesiredCursorVisibility = CursorVisibility.BoxFix;
         list.Visible = false;
         hiddenPanel = other;
         savedX = X;
@@ -1708,6 +1714,17 @@ class EditModeText : TextView
     Color?[] lineColors = Array.Empty<Color?>();
     List<Rune>? lineRef;
     int lastIdx;
+
+    // Without curses (NetDriver) the driver's cursor visibility gets stuck on Invisible: EnsureCursorVisibility
+    // overwrites the saved state, and TextView only tells the driver when its own wish changes. The driver
+    // then hides the cursor on every refresh. Re-assert the wish while focused; the curses driver already
+    // agrees, so this writes nothing there.
+    public override void PositionCursor()
+    {
+        base.PositionCursor();
+        if (HasFocus && (!Driver.GetCursorVisibility(out var current) || current != DesiredCursorVisibility))
+            Driver.SetCursorVisibility(DesiredCursorVisibility);
+    }
 
     protected override void SetNormalColor(List<Rune> line, int idx)
     {
