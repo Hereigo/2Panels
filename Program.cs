@@ -1405,7 +1405,9 @@ class Panel : FrameView
                 : partial ? ">" + Size(bytes).Replace(" ", "") : Size(bytes);
             date = up ? "" : e.LastWriteTime.ToString(dateFormat);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        // Any error, not only file-system ones: a date outside .NET's range (a file touched to year
+        // 5000000, say) throws ArgumentOutOfRangeException, and an exception here would end the app.
+        catch (Exception)
         {
             size = "<ERR>";
         }
@@ -1498,14 +1500,12 @@ class Panel : FrameView
         return sorted.ThenBy(e => e.Name, StringComparer.OrdinalIgnoreCase);
     }
 
-    // `read`, or `fallback` when the entry's metadata cannot be read (the errors Row shows as <ERR>).
+    // `read`, or `fallback` when the entry's metadata cannot be read (the errors Row shows as <ERR>),
+    // including a date outside .NET's range.
     static T Try<T>(Func<T> read, T fallback)
     {
         try { return read(); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
-        {
-            return fallback;
-        }
+        catch (Exception) { return fallback; }
     }
 
     IOrderedEnumerable<T> By<T, TKey>(IEnumerable<T> src, Func<T, TKey> key) =>
