@@ -17,6 +17,7 @@ catch (Exception e) when (!OperatingSystem.IsWindows() && e.Message.Contains("Cu
 // Key bindings from the user's settings.json (see KeyMap). What was wrong in it is shown once the app runs.
 var keyProblems = new List<string>();
 KeyMap keys;
+bool vimMode = false;   // Vim keys in Edit mode, from settings.json (see Vim.Enabled)
 Toplevel top;
 Panel left, right;
 // Init has taken over the terminal, and only Shutdown gives it back. The try around Application.Run
@@ -26,6 +27,7 @@ try
 {
     CursesKeys.Fix();   // Ctrl/Alt + arrows on Linux and macOS; see the class
     keys = KeyMap.Load(keyProblems);
+    vimMode = Vim.Enabled(keyProblems);
     top = Application.Top;
 
     // Linux/macOS: the shell's folder may have been deleted, and asking for it then throws. The home
@@ -191,10 +193,11 @@ Panel? Viewer() => right.IsEditMode ? right : left.IsEditMode ? left : null;
 // Esc: close Edit mode. Unsaved changes are asked about first. Returns false when the view stays
 // open: the user chose Cancel, or chose Save and the save failed. `quitting`: the app is about to
 // exit, so the panels are not reread after a save (a slow folder would show a dialog during quit).
-bool ExitEditMode(bool quitting = false)
+// `discard`: close without asking, dropping unsaved changes (Vim's :q!).
+bool ExitEditMode(bool quitting = false, bool discard = false)
 {
     if (Viewer() is not { } viewer) return true;
-    if (viewer.EditModeDirty)
+    if (!discard && viewer.EditModeDirty)
     {
         int answer = MessageBox.Query("Unsaved changes", $"Save changes to\n{viewed?.Path}?", 2, "Save", "Discard", "Cancel");
         bool stay = answer switch { 0 => !SaveEditMode(), 1 => false, _ => true };   // Esc (-1) is Cancel
@@ -322,7 +325,7 @@ void EditMode(FileInfo? file = null)
 
     try
     {
-        active.ShowEditMode(file, read.Text, active, passive, () => ExitEditMode());
+        active.ShowEditMode(file, read.Text, active, passive, () => ExitEditMode(), vimMode ? VimCommand : null);
         if (active.IsEditMode && status is { } bar)
         {
             // Last guard for editing: the text the viewer gives back must be the text it was given.
@@ -333,7 +336,8 @@ void EditMode(FileInfo? file = null)
             viewSaved = false;
             browseItems = bar.Items;
             bar.Items = new StatusItem[] {
-                new(Key.Esc, "~Esc~ Back", () => ExitEditMode()),
+                // The bar gets Esc before the editor: Vim uses it first to leave Insert mode.
+                new(Key.Esc, "~Esc~ Back", () => { if (Viewer()?.EditModeEsc() != true) ExitEditMode(); }),
                 new(keys["EditSave"], keys.Label("EditSave"), () => SaveEditMode(), () => Viewer()?.IsEditing == true),
                 // The Quit key closes Edit mode here, like Esc; pressed again on the main bar it quits.
                 new(keys["Quit"], keys.Label("Quit", "Close"), () => ExitEditMode()),
@@ -378,6 +382,27 @@ bool SaveEditMode()
         return false;
     }
     finally { viewer.FocusEditMode(); }   // the dialogs took the focus
+}
+
+// Vim's ex commands in Edit mode (see Vim). Returns a message for the editor's title, or null.
+string? VimCommand(string command)
+{
+    if (Viewer() is not { } viewer) return null;
+    switch (command)
+    {
+        case "w":
+            if (!viewer.IsEditing) return "View only";
+            SaveEditMode();
+            return null;
+        case "q": ExitEditMode(); return null;
+        case "q!": ExitEditMode(discard: true); return null;
+        case "wq":
+        case "x":   // also ZZ: saves only when there are changes
+            if (viewer.EditModeDirty && !SaveEditMode()) return null;
+            ExitEditMode();
+            return null;
+        default: return $"Not an editor command: {command}";
+    }
 }
 
 // Writes the text beside the file and then swaps it in, so a failed save leaves the file as it was.
@@ -1114,6 +1139,7 @@ class Panel : FrameView
     Panel? editModeReturnFocus;
     string? editModeTitle;
     string? editModeName;
+    string? editModeHeading;   // the title BeginEdit set; Vim adds its mode or pending keys after it
     // While Edit mode is open this panel covers the whole width and `hiddenPanel` is out of sight.
     Panel? hiddenPanel;
     Pos? savedX;
@@ -1128,13 +1154,17 @@ class Panel : FrameView
     public string EditModeContent => editMode?.Content ?? "";
     public void EditModeSaved(string content) => editMode?.MarkSaved(content);
     public void FocusEditMode() => editMode?.SetFocus();
+    // Esc on the Edit mode bar: true when Vim used it (left Insert mode, dropped a pending command).
+    public bool EditModeEsc() => editMode?.Vim?.Esc() == true;
 
     // Makes the open file editable, or leaves it view-only and names the reason in the title.
     public void BeginEdit(string? viewOnlyReason)
     {
         if (editMode == null) return;
         editMode.ReadOnly = viewOnlyReason != null;
-        Title = viewOnlyReason == null ? $"[Edit] {editModeName}" : $"[View only: {viewOnlyReason}] {editModeName}";
+        editModeHeading = viewOnlyReason == null ? $"[Edit] {editModeName}" : $"[View only: {viewOnlyReason}] {editModeName}";
+        Title = editModeHeading;
+        editMode.Vim?.Show();
     }
 
     public Panel(string dir)
@@ -1177,7 +1207,9 @@ class Panel : FrameView
         list.KeystrokeNavigator.TypingDelay = 1500;
     }
 
-    public void ShowEditMode(FileInfo file, string text, Panel returnFocus, Panel other, Action close)
+    // `vimCommand`: runs Vim's ex commands (:w, :q); null when Vim keys are off.
+    public void ShowEditMode(FileInfo file, string text, Panel returnFocus, Panel other, Action close,
+        Func<string, string?>? vimCommand)
     {
         if (editMode != null) return;
         editModeReturnFocus = returnFocus;
@@ -1198,6 +1230,7 @@ class Panel : FrameView
         //
         // Commented out, due to this "fix" is a primary cause of the issue in COSMIC terminal
         //if (!OperatingSystem.IsWindows()) editMode.DesiredCursorVisibility = CursorVisibility.BoxFix;
+        if (vimCommand != null) editMode.Vim = new Vim(editMode, editMode.RawKey, vimCommand, ShowVimStatus);
         list.Visible = false;
         hiddenPanel = other;
         savedX = X;
@@ -1208,6 +1241,12 @@ class Panel : FrameView
         Title = $"[Edit mode] {file.Name}";
         Add(editMode);
         editMode.SetFocus();
+    }
+
+    void ShowVimStatus(string status)
+    {
+        if (editMode == null || editModeHeading == null) return;
+        Title = status == "" ? editModeHeading : $"{editModeHeading}  {status}";
     }
 
     public void CloseEditMode()
@@ -1221,6 +1260,7 @@ class Panel : FrameView
         Width = savedWidth!;
         Title = editModeTitle!;
         editModeTitle = null;
+        editModeHeading = null;
         var returnFocus = editModeReturnFocus;
         editModeReturnFocus = null;
         returnFocus?.SetFocus();
@@ -1777,13 +1817,19 @@ class EditModeText : TextView
     public void MarkSaved(string content) => saved = content;
     static string Normalize(string text) => text.Replace("\r\n", "\n");
 
+    // Vim keys (see Vim); null when they are off.
+    public Vim? Vim { get; set; }
+    // The key as TextView alone handles it, for Vim's arrows, undo and redo.
+    public bool RawKey(KeyEvent keyEvent) => base.ProcessKey(keyEvent);
+
     public override bool ProcessKey(KeyEvent keyEvent)
     {
         if (keyEvent.Key == Key.Esc)
         {
-            close();
+            if (Vim?.Esc() != true) close();
             return true;
         }
+        if (Vim != null && Vim.ProcessKey(keyEvent)) return true;
         return base.ProcessKey(keyEvent);
     }
 }
@@ -2231,8 +2277,8 @@ class PathRows(List<FileSystemInfo> entries, string root) : IListDataSource
 // User settings, kept as one JSON object in settings.json under the user's config folder
 // (%APPDATA%\2Panels on Windows, $XDG_CONFIG_HOME/2Panels or ~/.config/2Panels on Linux, the same
 // ~/.config/2Panels on macOS). Comments and trailing commas are allowed when it is read. Each part of
-// the app reads its own key in the object and leaves the others alone; so far there is "keys"
-// (see KeyMap). The app was called Panels before; a settings.json left in the old "Panels" folder
+// the app reads its own key in the object and leaves the others alone; so far there are "keys"
+// (see KeyMap) and "editor" ({ "vim": true } turns on Vim keys in Edit mode, see Vim). The app was called Panels before; a settings.json left in the old "Panels" folder
 // is copied over once, when the new one does not exist yet. The old file is kept.
 static class Settings
 {
