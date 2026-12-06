@@ -26,7 +26,8 @@ A Far/Norton-Commander-style two-panel console file manager. One C# project (`ne
 - `KeyMap.Load` adds missing ids to `settings.json` but never rewrites a value already there. A bad, disallowed (`KeyMap.Allowed`) or clashing key is reported at start-up; a clash on one bar resets every key to its default.
 - New local functions go above `enum SortMode`, the first type declaration (top-level statements must precede types).
 - Pass `Browsing` as the command's `canExecute`, so the command is off while Edit mode is open. The editor has the focus then, and `Active()` is the panel that hosts it. Only Quit is exempt.
-- `StatusBar` swallows a key that matches any of its items, even a disabled one. That is why Edit mode swaps the whole bar for its own short one (Esc Back, F2 Save, F10 Close: in Edit mode F10 closes the editor, not the app) and `ExitEditMode` puts the old items back: otherwise Space, Del, Shift+Up or Ctrl+Left would never reach the editor.
+- `StatusBar` swallows a key that matches any of its items, even a disabled one. That is why Edit mode swaps the whole bar for its own short one (Esc Back, F2 Save, F10 Close: in Edit mode F10 closes the editor, not the app) and `ExitEditMode` puts the old items back: otherwise Del, Shift+Up or Ctrl+Left would never reach the editor.
+- Space (count a folder's size; nothing on a file) is the one fixed key outside `KeyMap`: the panel list (`SpaceKeyListView`) gets it before the `StatusBar` does, so a bar item could never run it. Its bar entry is a label on the unused `Key.F13`, and `KeyMap.Allowed` refuses plain Space.
 - Bind the Delete key as `Key.DeleteChar`. `Key.Delete` is code 127, which many terminals send for Backspace.
 - Keep the order of the status bar: plain keys first (they fit in 80 columns), then Shift/Alt commands (fit in about 120), then Ctrl shortcuts. A narrow terminal clips the bar on the right.
 - Capture `Active()` and `Passive()` before opening a dialog. They are derived from `right.HasFocus`, and a modal dialog takes the focus. Call `active.SetFocus()` when the command ends.
@@ -53,6 +54,7 @@ A Far/Norton-Commander-style two-panel console file manager. One C# project (`ne
 
 ## Decisions to keep
 
+- Quitting (F10, Ctrl+Q) asks "Quit 2Panels?" first, opening on "No", in `top.Closing`, which every way out goes through; unsaved Edit mode changes are asked about after that.
 - Delete (Del) sends entries to the Recycle Bin and its confirmation opens on "No". Do not add permanent deletion. Outside Windows, `Trash` runs the desktop's tool (`gio trash` or `trash-put` on Linux, Finder on macOS) and fails when there is none.
 - A folder count (Space) leaves out subfolders it cannot read and shows the total as a lower bound, like `>1.2G`. Do not show such a total as exact.
 - `Transfer` checks "destination inside source" by real path (`RealPath`) and, on Windows, by file identity (`Holds`) as well as by text, and picks rename or entry-by-entry move by volume (`Volume`), not by path root.

@@ -36,7 +36,7 @@ var cancelled = CancellationToken.None;
 string working = "";
 StatusBar? status = null;
 // The bar's own items, put aside while Edit mode shows its short bar. The swap is needed, not only
-// tidy: StatusBar swallows a key that matches any of its items, even a disabled one, so Space, Del,
+// tidy: StatusBar swallows a key that matches any of its items, even a disabled one, so Del,
 // Shift+Up or Ctrl+Left would never reach the editor.
 StatusItem[]? browseItems = null;
 ViewedFile? viewed = null;   // the file Edit mode is showing, with what a faithful save needs
@@ -210,7 +210,8 @@ void EditSettings()
 }
 
 // F10 on the main bar: quit. In Edit mode F10 only closes the editor (see EditMode). Ctrl+Q quits
-// from there too, and unsaved changes can keep the app open: see top.Closing below.
+// from there too. Either way the user confirms first, and unsaved changes can keep the app open:
+// see top.Closing below.
 void Quit() => Application.RequestStop();
 
 // Reads at most a fixed preview so large files cannot consume unbounded memory. Runs on the worker.
@@ -557,9 +558,11 @@ bool Transfer(FileSystemInfo src, string dst, bool move, List<string>? parents =
     if (move && !Directory.Exists(dst) && string.Equals(Volume(dir.FullName), Volume(dst), pathComparison))
     {
         try { Directory.Move(dir.FullName, dst); return true; }
-        // A volume mounted in a folder can still look like the same drive. The system then refuses
-        // the rename (ERROR_NOT_SAME_DEVICE) and the entry-by-entry move below does the work.
-        catch (IOException ex) when (OperatingSystem.IsWindows() && ex.HResult == unchecked((int)0x80070011)) { }
+        // A volume mounted in a folder can still look like the same drive (on Linux, a btrfs subvolume
+        // that is not mounted on its own, too). The system then refuses the rename, and the
+        // entry-by-entry move below does the work: ERROR_NOT_SAME_DEVICE on Windows, EXDEV elsewhere
+        // (.NET puts the errno in HResult; 18 on Linux and macOS).
+        catch (IOException ex) when (OperatingSystem.IsWindows() ? ex.HResult == unchecked((int)0x80070011) : ex.HResult == 18) { }
     }
 
     // A symlink or junction is copied by content and then removed itself, so the folder it points to
@@ -860,7 +863,14 @@ void ChangeDrive()
     string? chosen = null;
 
     var list = new TypeSearchListView(drives) { Width = Dim.Fill(), Height = Dim.Fill(2) };
-    int current = drives.FindIndex(d => active.Dir.StartsWith(d, StringComparison.OrdinalIgnoreCase));
+    // The drive the panel is on: the longest root its folder lies in, compared whole folder names at a
+    // time. Outside Windows "/" holds every path, and "/home" must not take "/homework".
+    var same = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+    string Slash(string p) => System.IO.Path.EndsInDirectorySeparator(p) ? p : p + System.IO.Path.DirectorySeparatorChar;
+    int current = -1;
+    for (int i = 0; i < drives.Count; i++)
+        if (Slash(active.Dir).StartsWith(Slash(drives[i]), same) && (current < 0 || drives[i].Length > drives[current].Length))
+            current = i;
     if (current > 0) list.SelectedItem = current;
     var go = new Button("Go to", is_default: true);
     var cancel = new Button("Cancel");
@@ -906,13 +916,15 @@ void SwapPanels()
 bool Browsing() => !left.IsEditMode && !right.IsEditMode;
 
 // A narrow terminal clips the bar on the right, so the plain keys come first (they fit in 80 columns),
-// then the Shift/Alt commands (up to here fits in about 120), then reread and the sort shortcuts.
+// then the Shift/Alt commands (up to here fits in about 120), then the Ctrl shortcuts.
 // One status bar item: the command's key and label come from the key map, so settings.json can rebind it.
 StatusItem Command(string id, Action run, Func<bool>? canExecute = null) =>
     new(keys[id], keys.Label(id), run, canExecute);
 
 status = new StatusBar(new StatusItem[] {
-    Command("DirSize",     () => Active().CalcSize(), Browsing),
+    // Only a label: Space is fixed in the panel list (Panel.SpaceKeyListView), which gets it before the
+    // bar does, so it is not in the key map. F13, like the Sort label below, is a key nobody presses.
+    new(Key.F13,               "~Spc~ DSize", null),
     Command("Rename",      Rename, Browsing),
     Command("Edit",        () => EditMode(), Browsing),
     Command("Copy",        Copy, Browsing),
@@ -920,12 +932,15 @@ status = new StatusBar(new StatusItem[] {
     Command("NewFolder",   NewFolder, Browsing),
     Command("Settings",    EditSettings, Browsing),
     Command("Quit",        Quit),
+    // The default Delete key is DeleteChar. Key.Delete is code 127, which many terminals send for
+    // Backspace, so binding it would make Backspace delete.
+    Command("Delete",      Delete, Browsing),
     Command("NewFile",     NewFile, Browsing),
     Command("MarkUp",      () => Active().ToggleMark(moveDown: false), Browsing),
     Command("MarkDown",    () => Active().ToggleMark(moveDown: true), Browsing),
-    Command("SelectAll",   () => Active().SelectAll(), Browsing),
     Command("Find",        Find, Browsing),
     Command("ChangeDrive", ChangeDrive, Browsing),
+    Command("SelectAll",   () => Active().SelectAll(), Browsing),
     Command("LeftToRight", () => MirrorDir(left, right), Browsing),
     Command("RightToLeft", () => MirrorDir(right, left), Browsing),
     Command("SwapPanels",  SwapPanels, Browsing),
@@ -936,9 +951,6 @@ status = new StatusBar(new StatusItem[] {
     Command("SortSize",      () => Active().SetSort(SortMode.Size), Browsing),
     // Reread both panels, to pick up changes made outside the app.
     Command("Reload",      () => { left.Reload(); right.Reload(); }, Browsing),
-    // The default Delete key is DeleteChar. Key.Delete is code 127, which many terminals send for
-    // Backspace, so binding it would make Backspace delete.
-    Command("Delete",      Delete, Browsing),
 });
 
 // Black background like the panels instead of the default grey bar. The disabled items are dark grey.
@@ -952,8 +964,19 @@ status.ColorScheme = new ColorScheme
 };
 
 // Every way out goes through here: F10, and Ctrl+Q, which Terminal.Gui binds as its own quit key
-// and handles even while the editor has the focus. Unsaved changes are asked about first.
-top.Closing += e => { if (!ExitEditMode(quitting: true)) e.Cancel = true; };
+// and handles even while the editor has the focus. The user confirms first (the question opens on
+// "No", like Delete's); then unsaved changes in Edit mode are asked about.
+top.Closing += e =>
+{
+    var back = Active();   // the dialog takes the focus; captured before it opens
+    if (MessageBox.Query("Quit", "Quit 2Panels?", 1, "Yes", "No") != 0)   // Esc (-1) is No
+    {
+        e.Cancel = true;
+        if (Viewer() is { } viewer) viewer.FocusEditMode(); else back.SetFocus();
+        return;
+    }
+    if (!ExitEditMode(quitting: true)) e.Cancel = true;
+};
 
 top.Add(left, right, status);
 if (keyProblems.Count > 0)
@@ -1216,8 +1239,8 @@ class Panel : FrameView
         if (System.IO.Path.GetDirectoryName(entry.FullName) is { } parent) Load(parent, entry.FullName);
     }
 
-    // Space: count the size of the folder under the cursor in the background and show it
-    // in the size column. Pressing Space again recounts.
+    // Space: count the size of the folder under the cursor in the background and show it in the size
+    // column. Pressing Space again recounts. On a file or the ".." row it does nothing.
     public void CalcSize()
     {
         if (Selected is not DirectoryInfo dir) return;
@@ -1500,22 +1523,60 @@ class Panel : FrameView
         else if (item is FileInfo f)
         {
             // Fails when the file is gone, has no handler, or an elevation prompt is declined.
-            try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(f.FullName) { UseShellExecute = true })?.Dispose(); }
+            try
+            {
+                if (OperatingSystem.IsWindows())
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(f.FullName) { UseShellExecute = true })?.Dispose();
+                else OpenOutside(f);
+            }
             catch (Exception ex) { MessageBox.ErrorQuery("Error", ex.Message, "OK"); }
         }
     }
 
+    // Linux and macOS: shell-executing a file with the executable bit runs it, attached to this very
+    // terminal, so its output would draw over the panels and it would read the keyboard along with the
+    // app. The desktop's opener (xdg-open, or open on macOS) is run instead, with every stream
+    // redirected, so a script is handed to its application rather than run. The opener's complaint is
+    // shown when it fails. It is waited for in the background: the opener may stay until the
+    // application it started exits.
+    static void OpenOutside(FileInfo f)
+    {
+        string tool = OperatingSystem.IsMacOS() ? "open" : "xdg-open";
+        var start = new System.Diagnostics.ProcessStartInfo(tool)
+            { RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true };
+        start.ArgumentList.Add(f.FullName);
+        System.Diagnostics.Process? process;
+        try { process = System.Diagnostics.Process.Start(start); }
+        catch (System.ComponentModel.Win32Exception) { process = null; }
+        if (process == null)
+            throw new PlatformNotSupportedException($"Cannot open files: {tool} was not found.");
+        process.StandardInput.Close();
+        Task.Run(() =>
+        {
+            using (process)
+            {
+                var output = process.StandardOutput.ReadToEndAsync();   // drained, so a full pipe cannot block the tool
+                string complaint = process.StandardError.ReadToEnd().Trim();
+                output.Wait();
+                process.WaitForExit();
+                if (process.ExitCode == 0) return;
+                string message = complaint == "" ? $"{f.Name}: {tool} failed with exit code {process.ExitCode}."
+                                                 : $"{f.Name}: {complaint}";
+                Application.MainLoop?.Invoke(() => MessageBox.ErrorQuery("Error", message, "OK"));
+            }
+        });
+    }
+
+    // Space counts the folder under the cursor (CalcSize, which ignores files). It is fixed here, not in
+    // the key map: the list gets Space before the status bar, and ListView would otherwise take it as
+    // type-to-search input. KeyMap.Allowed refuses plain Space for that reason.
     sealed class SpaceKeyListView(Action onSpace) : TypeSearchListView
     {
         public override bool ProcessKey(KeyEvent keyEvent)
         {
-            // ListView otherwise consumes Space as type-to-search input.
-            if (keyEvent.Key == Key.Space)
-            {
-                onSpace();
-                return true;
-            }
-            return base.ProcessKey(keyEvent);
+            if (keyEvent.Key != Key.Space) return base.ProcessKey(keyEvent);
+            onSpace();
+            return true;
         }
     }
 }
@@ -2101,11 +2162,71 @@ static class Settings
             { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }));
         File.Move(temp, FilePath, overwrite: true);
     }
+
+    // Adds `entries` to the "keys" object of the existing file by inserting text right after its "{",
+    // so everything else in the file, comments and layout included, stays as the user wrote it. When
+    // the file has no "keys", the object is inserted at the start of the root. The result is parsed
+    // before it is saved; if it is not right, the file is left alone and this throws.
+    public static void AddKeys(IReadOnlyList<(string Id, string Value)> entries)
+    {
+        if (FilePath == null || entries.Count == 0) return;
+        byte[] bytes = File.ReadAllBytes(FilePath);
+        int bom = bytes.AsSpan().StartsWith("\xEF\xBB\xBF"u8) ? 3 : 0;
+        var json = bytes.AsMemory(bom);
+        string nl = json.Span.IndexOf("\r\n"u8) >= 0 ? "\r\n" : "\n";
+
+        var (at, inKeys, hasMembers) = FindKeys(json.Span);
+        string Str(string s) => JsonSerializer.Serialize(s);
+        string members = string.Join(",", entries.Select(e => $"{nl}        {Str(e.Id)}: {Str(e.Value)}"));
+        string text = inKeys ? members : $"{nl}    \"keys\": {{{members}{nl}    }}";
+        if (hasMembers) text += ",";
+
+        int cut = bom + at;
+        byte[] result = [.. bytes.AsSpan(0, cut), .. System.Text.Encoding.UTF8.GetBytes(text), .. bytes.AsSpan(cut)];
+
+        var options = new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true };
+        if (JsonNode.Parse(result.AsSpan(bom), documentOptions: options) is not JsonObject { } check
+            || check["keys"] is not JsonObject keys || entries.Any(e => !keys.ContainsKey(e.Id)))
+            throw new InvalidDataException("adding the missing keys to the file went wrong; it was left as it was");
+
+        string temp = FilePath + ".tmp";
+        File.WriteAllBytes(temp, result);
+        File.Move(temp, FilePath, overwrite: true);
+    }
+
+    // Where to insert in the file: just after the "{" of "keys" (inKeys), or of the root when there is
+    // no "keys". `hasMembers`: that object already has members, so the insert needs a comma after it.
+    static (int At, bool InKeys, bool HasMembers) FindKeys(ReadOnlySpan<byte> json)
+    {
+        var reader = new Utf8JsonReader(json, new JsonReaderOptions
+            { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
+        if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
+            throw new InvalidDataException("the file does not hold a JSON object");
+        int rootAt = (int)reader.TokenStartIndex + 1;
+        bool rootHasMembers = false;
+        while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
+        {
+            rootHasMembers = true;
+            bool isKeys = reader.ValueTextEquals("keys"u8);
+            reader.Read();
+            if (isKeys)
+            {
+                if (reader.TokenType != JsonTokenType.StartObject)
+                    throw new InvalidDataException("\"keys\" is not a JSON object");
+                int at = (int)reader.TokenStartIndex + 1;
+                reader.Read();
+                return (at, true, reader.TokenType != JsonTokenType.EndObject);
+            }
+            reader.Skip();
+        }
+        return (rootAt, false, rootHasMembers);
+    }
 }
 
-// The key of every command on the status bars. Defaults are below; settings.json can change them in
+// The key of every command on the status bars, except Space (folder size), which is fixed in the panel
+// list (see Panel.SpaceKeyListView), and Esc Back in Edit mode. Defaults are below; settings.json can change them in
 // its "keys" object, which maps a command id to a key name such as "F5", "Ctrl+F3", "Shift+Up",
-// "Alt+F7", "Ctrl+Shift+D" or "Space". A command the file does not name keeps its default, and the
+// "Alt+F7", "Ctrl+Shift+D" or "Ctrl+Space". A command the file does not name keeps its default, and the
 // file is then saved with it added, so it always lists the whole map. Values already in the file are
 // never rewritten, so a typo stays there for the user to fix rather than being lost.
 // A bad name, a key that is not allowed (see Allowed) or one bound twice on the same bar is reported
@@ -2116,7 +2237,6 @@ sealed class KeyMap
     // A key may be used once per bar. Quit is on both.
     static readonly (string Id, Key Default, string Title, string Bars)[] Commands =
     {
-        ("DirSize",       Key.Space,                     "DSize",  "B"),
         ("Rename",        Key.F2,                        "Ren",    "B"),
         ("Edit",          Key.F4,                        "Edt",    "B"),
         ("Copy",          Key.F5,                        "Cp",     "B"),
@@ -2124,12 +2244,13 @@ sealed class KeyMap
         ("NewFolder",     Key.F7,                        "Mkd",    "B"),
         ("Settings",      Key.F9,                        "Cfg",    "B"),
         ("Quit",          Key.F10,                       "Qt",     "BE"),
+        ("Delete",        Key.DeleteChar,                "Del",    "B"),
         ("NewFile",       Key.ShiftMask | Key.F4,        "File",   "B"),
         ("MarkUp",        Key.ShiftMask | Key.CursorUp,  "Mark",   "B"),
         ("MarkDown",      Key.ShiftMask | Key.CursorDown,"Mark",   "B"),
-        ("SelectAll",     Key.CtrlMask | Key.A,          "All",    "B"),
         ("Find",          Key.AltMask | Key.F7,          "Find",   "B"),
         ("ChangeDrive",   Key.AltMask | Key.F1,          "Drv",    "B"),
+        ("SelectAll",     Key.CtrlMask | Key.A,          "All",    "B"),
         ("LeftToRight",   Key.CtrlMask | Key.CursorRight,"L→R",    "B"),
         ("RightToLeft",   Key.CtrlMask | Key.CursorLeft, "R→L",    "B"),
         ("SwapPanels",    Key.CtrlMask | Key.U,          "Swap",   "B"),
@@ -2138,7 +2259,6 @@ sealed class KeyMap
         ("SortDate",      Key.CtrlMask | Key.F5,         "Dt",     "B"),
         ("SortSize",      Key.CtrlMask | Key.F6,         "Sz",     "B"),
         ("Reload",        Key.CtrlMask | Key.R,          "Reload", "B"),
-        ("Delete",        Key.DeleteChar,                "Del",    "B"),
         ("EditSave",      Key.F2,                        "Save",   "E"),
     };
 
@@ -2182,14 +2302,15 @@ sealed class KeyMap
         var defaults = Commands.ToDictionary(c => c.Id, c => c.Default);
         var keys = new Dictionary<string, Key>(defaults);
 
-        JsonObject? root;
-        try { root = Settings.Read() ?? new JsonObject(); }
+        JsonObject? read;
+        try { read = Settings.Read(); }
         catch (Exception e)
         {
             // Do not save over a file that could not be read: the user's settings would be lost.
             problems.Add(e.Message);
             return new KeyMap(keys);
         }
+        var root = read ?? new JsonObject();
 
         if (root["keys"] is not JsonObject map)
         {
@@ -2201,10 +2322,10 @@ sealed class KeyMap
             root["keys"] = map = new JsonObject();
         }
 
-        bool added = false;
+        var missing = new List<(string Id, string Key)>();
         foreach (var (id, def, _, bars) in Commands)
         {
-            if (!map.ContainsKey(id)) { map[id] = Format(def); added = true; continue; }
+            if (!map.ContainsKey(id)) { missing.Add((id, Format(def))); continue; }
             if (map[id] is not JsonValue value || !value.TryGetValue(out string? text))
                 problems.Add($"{id}: the key must be a string such as \"Ctrl+F3\".");
             else if (!TryParse(text, out var key))
@@ -2225,8 +2346,18 @@ sealed class KeyMap
                 keys = new Dictionary<string, Key>(defaults);
             }
 
-        if (added)
-            try { Settings.Write(root); }
+        // A new file is written whole. An existing one gets the missing keys inserted into its text, so
+        // the user's comments and layout stay.
+        if (missing.Count > 0)
+            try
+            {
+                if (read != null) Settings.AddKeys(missing);
+                else
+                {
+                    foreach (var (id, key) in missing) map[id] = key;
+                    Settings.Write(root);
+                }
+            }
             catch (Exception e) { problems.Add($"Could not save the settings: {e.Message}"); }
         return new KeyMap(keys);
     }
@@ -2289,7 +2420,10 @@ sealed class KeyMap
         if (bare is Key.Esc or Key.Enter or Key.Tab or Key.Backspace) return "is used by the panels and the editor.";
         if ((key & (Key.CtrlMask | Key.AltMask)) != 0 || IsFKey(bare)) return null;
         if (editBar) return "would be typed in the editor; use an F key or add Ctrl or Alt.";
-        if (bare is Key.Space or Key.DeleteChar or Key.InsertChar) return null;
+        // Plain Space never reaches the status bar: the panel list takes it first to count a folder
+        // (see SpaceKeyListView).
+        if (bare == Key.Space) return "counts folder sizes in the panels; add Ctrl or Alt.";
+        if (bare is Key.DeleteChar or Key.InsertChar) return null;
         if ((key & Key.ShiftMask) != 0 && bare is Key.CursorUp or Key.CursorDown or Key.CursorLeft or Key.CursorRight
             or Key.Home or Key.End or Key.PageUp or Key.PageDown) return null;
         return "is needed for moving in or searching the panels; add Ctrl or Alt.";
