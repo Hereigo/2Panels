@@ -1038,6 +1038,10 @@ class Panel : FrameView
             X = 0, Y = 0, Width = Dim.Fill(), Height = Dim.Fill(),
             ReadOnly = true, WordWrap = false,
         };
+        // Outside Windows, ask for a steady block cursor. The default visibility makes the curses
+        // driver send DECSCUSR 0 ("terminal's default shape"), and some terminals (COSMIC terminal)
+        // then show no cursor at all. Windows keeps its console default.
+        if (!OperatingSystem.IsWindows()) editMode.DesiredCursorVisibility = CursorVisibility.BoxFix;
         list.Visible = false;
         hiddenPanel = other;
         savedX = X;
