@@ -15,7 +15,7 @@ A Far/Norton-Commander-style two-panel console file manager. One C# project (`ne
 
 ## Terminal.Gui is v1
 
-- The UI uses Terminal.Gui 1.17.1, the v1 API. Most current docs and samples target v2, a breaking rewrite. Do not copy v2 code.
+- The UI uses Terminal.Gui 1.19.0, the v1 API. Most current docs and samples target v2, a breaking rewrite. Do not copy v2 code.
 - The v1 names in use: `Application.Top`, `StatusBar`/`StatusItem`, `Key.CtrlMask | Key.F3`, `ListView.Source`, `ListView.OpenSelectedItem`, `MessageBox.Query` (returns the button index, `-1` on Esc).
 - Write `Terminal.Gui.Attribute` in full. `Attribute` alone is ambiguous with `System.Attribute`.
 - v1 draws only the 16 console colours.
