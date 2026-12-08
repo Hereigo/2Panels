@@ -2063,7 +2063,8 @@ class Syntax
 // on), but ncurses numbers them at run time from the terminfo entry, and the numbers differ between
 // ncurses versions and TERM values: ncurses 6.6 with xterm-256color gives Ctrl+Left 554. With the
 // wrong code the key arrives as an unknown one, so Ctrl+Left/Right did nothing. define_key binds each
-// xterm sequence to the code Terminal.Gui expects. Any failure leaves the keys as they were.
+// xterm sequence to the code Terminal.Gui expects, and Konsole's form of F1-F4 with a modifier (see
+// below). Any failure leaves the keys as they were.
 static class CursesKeys
 {
     delegate int DefineKey(string sequence, int code);
@@ -2095,6 +2096,16 @@ static class CursesKeys
             Bind(define, "\x1b[1;{0}F", 528, 529, 530, 531, 532);   // End
             Bind(define, "\x1b[5;{0}~", 553, 554, 555, 556, 557);   // PgUp
             Bind(define, "\x1b[6;{0}~", 548, 549, 550, 551, 552);   // PgDn
+
+            // F1-F4 with a modifier. xterm sends "ESC [1;2S" for Shift+F4, which terminfo knows; Konsole
+            // sends "ESC O2S", which ncurses does not, so it dropped "ESC O2" and passed a plain "S"
+            // (type-to-search): Shift+F4, Ctrl+F4, Alt+F1 did nothing. Bind that form to the codes the
+            // xterm form gets, KEY_F(n) shifted by 12 per modifier step, which Terminal.Gui maps back.
+            //                                  Shift Alt  Sh+Alt  Ctrl  Sh+Ctrl
+            foreach (var (mod, offset) in new[] { (2, 12), (3, 48), (4, 60), (5, 24), (6, 36) })
+                for (int f = 1; f <= 4; f++)
+                    if (264 + f + offset <= 327)   // KEY_F0 = 264; past KEY_F(63) are other keys (Shift+Alt+F4)
+                        define($"\x1bO{mod}{(char)('O' + f)}", 264 + f + offset);   // P Q R S
         }
         catch { }
     }
