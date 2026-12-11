@@ -51,8 +51,8 @@ Panel Active()  => right.HasFocus ? right : left;
 Panel Passive() => right.HasFocus ? left : right;
 
 bool overwriteAll = false;   // "All" was chosen in the overwrite dialog; ForTargets resets it per command
-// The mount points outside Windows, longest first, read once per command by Transfer's Volume (reading
-// the mount table for every file made moving many files slow). ForTargets resets it, so a drive
+// The mount points outside Windows, longest first, read once per command by MountPoints, for Transfer's
+// Volume and Erase (reading the mount table for every file made moving many files slow). ForTargets resets it, so a drive
 // mounted between commands is seen by the next one.
 string[]? mounts = null;
 // Copy, Move and Delete run on a worker thread (see RunInBackground). `cancelled` is the Cancel button
@@ -73,7 +73,8 @@ bool viewSaved = false;      // the file was saved from Edit mode: reread the pa
 // the entry and its path in the other panel, and returns false if it did not process the entry in
 // full (something was skipped).
 // The run stops at the first error: entries fully done are unmarked, the rest stay marked.
-void ForTargets(string verb, bool toOtherPanel, Func<FileSystemInfo, string, bool> action)
+// `permanent`: Erase, which deletes for good; its question says so, in the red error colours.
+void ForTargets(string verb, bool toOtherPanel, Func<FileSystemInfo, string, bool> action, bool permanent = false)
 {
     var active = Active();     // remember before the dialog steals focus
     var passive = Passive();
@@ -88,10 +89,16 @@ void ForTargets(string verb, bool toOtherPanel, Func<FileSystemInfo, string, boo
         active.SetFocus();
         return;
     }
-    // Recycling is recoverable, but its confirmation opens on "No".
+    // Recycling is recoverable, so its confirmation opens on "Yes", like Copy and Move. Erase deletes
+    // for good, so its confirmation opens on "No".
     string bin = OperatingSystem.IsWindows() ? "Recycle Bin" : "Trash";
-    string question = toOtherPanel ? $"{verb} {what} to\n{to}?" : $"Move {what} to the {bin}?";
-    if (MessageBox.Query(verb, question, toOtherPanel ? 0 : 1, "Yes", "No") == 0)
+    string question = toOtherPanel ? $"{verb} {what} to\n{to}?"
+        : permanent ? $"Delete {what} PERMANENTLY?\nThis skips the {bin} and cannot be undone."
+        : $"Move {what} to the {bin}?";
+    int answer = permanent
+        ? MessageBox.ErrorQuery(verb, question, 1, "Yes", "No")
+        : MessageBox.Query(verb, question, 0, "Yes", "No");
+    if (answer == 0)
     {
         overwriteAll = false;
         mounts = null;
@@ -191,6 +198,8 @@ void Copy() => ForTargets("Copy", toOtherPanel: true, (src, dst) => Transfer(src
 void Move() => ForTargets("Move", toOtherPanel: true, (src, dst) => Transfer(src, dst, move: true));
 
 void Delete() => ForTargets("Delete", toOtherPanel: false, (item, _) => Remove(item));
+
+void EraseTargets() => ForTargets("Erase", toOtherPanel: false, (item, _) => Erase(item), permanent: true);
 
 // The panel that shows Edit mode, if one does.
 Panel? Viewer() => right.IsEditMode ? right : left.IsEditMode ? left : null;
@@ -603,6 +612,61 @@ void Trash(FileSystemInfo item)
         : "Cannot move to the Trash: install gio (GLib) or trash-cli.");
 }
 
+// Shift+Del: deletes one entry for good, skipping the Recycle Bin / Trash, on every platform. The walk
+// is the app's own rather than Directory.Delete(recursive), so Cancel and the progress dialog work
+// entry by entry (Step), and these rules hold:
+// - A link or junction is removed itself; what it points to is never entered or touched.
+// - Outside Windows, a folder that is a mount point (another drive, a bind mount) is refused, so the
+//   walk never empties a file system mounted inside the folder. On Windows a mounted folder is a
+//   reparse point, so the rule above already covers it.
+// - On Windows the read-only attribute is cleared first (the user has confirmed the deletion), as the
+//   system would refuse such an entry. Outside Windows the folder's own permissions decide, as for rm.
+// The walk stops at the first error. A folder may then be partly deleted; the error says so, and
+// the folder stays marked. Cancel stops it the same way, quietly, like every cancelled run.
+bool Erase(FileSystemInfo item)
+{
+    // Mount points are real paths, so the walk starts from the entry's real place. The entry itself is
+    // not resolved: when it is a link, it is the link that goes.
+    string path = item.FullName;
+    if (!OperatingSystem.IsWindows() && System.IO.Path.GetDirectoryName(path) is { } folder)
+        path = System.IO.Path.Combine(RealPath(folder), item.Name);
+    int erased = 0;
+    try { Walk(item is DirectoryInfo ? new DirectoryInfo(path) : new FileInfo(path)); }
+    catch (Exception ex) when (erased > 0 && ex is IOException or UnauthorizedAccessException)
+    {
+        throw new IOException($"{ex.Message}\nErase stopped; part of {item.Name} is already deleted.", ex);
+    }
+    return true;
+
+    void Walk(FileSystemInfo entry)
+    {
+        Step(entry);
+        bool link = entry.LinkTarget != null;
+        if (OperatingSystem.IsWindows() && !link && entry.Attributes.HasFlag(FileAttributes.ReadOnly))
+            entry.Attributes &= ~FileAttributes.ReadOnly;
+
+        if (entry is DirectoryInfo dir && !link)
+        {
+            if (!OperatingSystem.IsWindows() && MountPoints().Contains(System.IO.Path.TrimEndingDirectorySeparator(dir.FullName)))
+                throw new IOException($"{dir.FullName} is a mount point (another drive is mounted there), so it is not erased.");
+            foreach (var child in dir.GetFileSystemInfos()) Walk(child);
+            Step(dir);
+            dir.Delete(recursive: false);   // empty by now; not recursive, so nothing goes unseen
+        }
+        // A link to a folder: on Windows RemoveDirectory takes the junction or symlink away, never its
+        // target. Elsewhere it is a plain symlink, which unlink (File.Delete) removes.
+        else if (entry is DirectoryInfo && OperatingSystem.IsWindows()) Directory.Delete(entry.FullName, recursive: false);
+        else File.Delete(entry.FullName);   // a file, or a link to anything (the link only)
+        erased++;
+    }
+}
+
+// The mount points outside Windows, longest first, without a trailing separator except "/" itself.
+// Read once per command (see `mounts`).
+string[] MountPoints() => mounts ??= DriveInfo.GetDrives()
+    .Select(d => d.Name.Length > 1 ? System.IO.Path.TrimEndingDirectorySeparator(d.Name) : d.Name)
+    .OrderByDescending(mount => mount.Length).ToArray();
+
 // The path with the links in it followed, so that two ways to the same folder compare as equal.
 // The part that does not exist yet, and a link that cannot be resolved, stay as written.
 static string RealPath(string path)
@@ -711,9 +775,7 @@ bool Transfer(FileSystemInfo src, string dst, bool move, List<string>? parents =
         string folder = RealPath(System.IO.Path.GetDirectoryName(path) ?? path);
         return OperatingSystem.IsWindows()
             ? System.IO.Path.GetPathRoot(folder) ?? ""
-            : (mounts ??= DriveInfo.GetDrives().Select(d => d.Name)
-                    .OrderByDescending(mount => mount.Length).ToArray())
-                .FirstOrDefault(mount => Inside(folder, mount)) ?? "/";
+            : MountPoints().FirstOrDefault(mount => Inside(folder, mount)) ?? "/";
     }
     // Fast path: nothing to merge with and no drive to cross, so the folder moves as one piece.
     // (A rename cannot cross drives; the entry-by-entry move below can.) On Windows the roots as
@@ -1185,6 +1247,9 @@ status = new StatusBar(new StatusItem[] {
     // Backspace, so binding it would make Backspace delete.
     Command("Delete",      Delete, Browsing),
     Command("NewFile",     NewFile, Browsing),
+    // Shift+Del deletes for good, skipping the Recycle Bin / Trash. On Linux and macOS the curses
+    // driver reports it only thanks to CursesKeys.
+    Command("Erase",       EraseTargets, Browsing),
     Command("MarkUp",      () => Active().ToggleMark(moveDown: false), Browsing),
     Command("MarkDown",    () => Active().ToggleMark(moveDown: true), Browsing),
     Command("Find",        Find, Browsing),
@@ -1214,7 +1279,7 @@ status.ColorScheme = new ColorScheme
 
 // Every way out goes through here: F10, and Ctrl+Q, which Terminal.Gui binds as its own quit key
 // and handles even while the editor has the focus. The user confirms first (the question opens on
-// "No", like Delete's); then unsaved changes in Edit mode are asked about.
+// "No", like Erase's); then unsaved changes in Edit mode are asked about.
 top.Closing += e =>
 {
     var back = Active();   // the dialog takes the focus; captured before it opens
@@ -2206,7 +2271,7 @@ class Syntax
     }
 }
 
-// Linux and macOS: makes Ctrl/Alt/Shift with the arrows, Home, End, PgUp and PgDn reach the app.
+// Linux and macOS: makes Ctrl/Alt/Shift with the arrows, Home, End, PgUp, PgDn and Delete reach the app.
 // Terminal.Gui v1's curses driver expects these keys as fixed ncurses codes (Ctrl+Left = 545, and so
 // on), but ncurses numbers them at run time from the terminfo entry, and the numbers differ between
 // ncurses versions and TERM values: ncurses 6.6 with xterm-256color gives Ctrl+Left 554. With the
@@ -2254,6 +2319,21 @@ static class CursesKeys
                 for (int f = 1; f <= 4; f++)
                     if (264 + f + offset <= 327)   // KEY_F0 = 264; past KEY_F(63) are other keys (Shift+Alt+F4)
                         define($"\x1bO{mod}{(char)('O' + f)}", 264 + f + offset);   // P Q R S
+
+            // Delete with a modifier ("ESC [3;2~" is Shift+Del). ncurses gives these codes Terminal.Gui
+            // does not know: Shift+Del arrived as an unknown key, so it could not be bound, and Ctrl+Del
+            // and Alt+Del as wrong ones (Alt+End, Ctrl+Shift+Down). Unbound here, the sequence reaches
+            // Terminal.Gui's own decoder, which reads it right but names it Key.Delete (code 127) plus
+            // the modifier. That is put back as DeleteChar plus the modifier below, the key the Windows
+            // and .NET drivers report, so one binding (Shift+Del for Erase) works with every driver.
+            // A plain Key.Delete is left alone: it is what Backspace sends in many terminals.
+            for (int mod = 2; mod <= 8; mod++) define($"\x1b[3;{mod}~", 0);
+            const Key Mods = Key.ShiftMask | Key.CtrlMask | Key.AltMask;
+            Application.RootKeyEvent += e =>
+            {
+                if ((e.Key & ~Mods) == Key.Delete && (e.Key & Mods) != 0) e.Key = (e.Key & Mods) | Key.DeleteChar;
+                return false;   // only renamed: the key goes on to the bar and the views as usual
+            };
         }
         catch { }
     }
@@ -2658,6 +2738,7 @@ sealed class KeyMap
         ("Quit",          Key.F10,                       "Qt",     "BE"),
         ("Delete",        Key.DeleteChar,                "Del",    "B"),
         ("NewFile",       Key.ShiftMask | Key.F4,        "File",   "B"),
+        ("Erase",         Key.ShiftMask | Key.DeleteChar,"Erase",  "B"),
         ("MarkUp",        Key.ShiftMask | Key.CursorUp,  "Mark",   "B"),
         ("MarkDown",      Key.ShiftMask | Key.CursorDown,"Mark",   "B"),
         ("Find",          Key.AltMask | Key.F7,          "Find",   "B"),
