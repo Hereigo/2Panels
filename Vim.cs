@@ -408,7 +408,7 @@ sealed class Vim
     }
 
     // TextView's own multi-line insert, which records one undo step and is what its Paste uses. It is
-    // private, so it is found by name; the package is pinned (1.17.1). Should it go, typing the text key
+    // private, so it is found by name; the package is pinned (1.19.0). Should it go, typing the text key
     // by key still works, only with one undo step per character.
     static readonly MethodInfo? insertText = typeof(TextView).GetMethod("InsertText",
         BindingFlags.Instance | BindingFlags.NonPublic, new[] { typeof(NStack.ustring) });

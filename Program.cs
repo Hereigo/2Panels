@@ -51,6 +51,10 @@ Panel Active()  => right.HasFocus ? right : left;
 Panel Passive() => right.HasFocus ? left : right;
 
 bool overwriteAll = false;   // "All" was chosen in the overwrite dialog; ForTargets resets it per command
+// The mount points outside Windows, longest first, read once per command by Transfer's Volume (reading
+// the mount table for every file made moving many files slow). ForTargets resets it, so a drive
+// mounted between commands is seen by the next one.
+string[]? mounts = null;
 // Copy, Move and Delete run on a worker thread (see RunInBackground). `cancelled` is the Cancel button
 // of the command that is running; `working` is the entry in hand, written by the worker and shown in
 // the progress dialog.
@@ -90,6 +94,7 @@ void ForTargets(string verb, bool toOtherPanel, Func<FileSystemInfo, string, boo
     if (MessageBox.Query(verb, question, toOtherPanel ? 0 : 1, "Yes", "No") == 0)
     {
         overwriteAll = false;
+        mounts = null;
         var done = new List<FileSystemInfo>();   // filled by the worker, read once it has finished
         var error = RunInBackground(verb, () =>
         {
@@ -407,19 +412,47 @@ string? VimCommand(string command)
 
 // Writes the text beside the file and then swaps it in, so a failed save leaves the file as it was.
 // Runs on the worker. Returns the new date and length, to compare at the next save.
+// Outside Windows the swap is a rename, which gives the file a new inode: it would then belong to
+// whoever runs the app, and a hard link's other names would keep the old text. So the file is
+// written in place instead (not crash-safe, but the only way to keep it the same file) when the temp
+// file cannot be created (a folder this user cannot write to), when the temp file got another owner or
+// group than the file, when the file has more than one hard link, or when the path is a symbolic link
+// (a rename would replace the link with a plain file).
 (DateTime Stamp, long Length) WriteViewed(ViewedFile file, string text)
 {
     var target = new FileInfo(file.Path);
     Step(target);
+    byte[] bytes;   // encoded first, so the in-place write is as short as possible
+    using (var buffer = new MemoryStream())
+    {
+        using (var writer = new StreamWriter(buffer, file.Encoding)) writer.Write(text);
+        bytes = buffer.ToArray();
+    }
+
+    bool unix = !OperatingSystem.IsWindows();
+    if (unix && target.Exists && target.LinkTarget != null) return WriteInPlace(target, bytes);
     string temp = System.IO.Path.Combine(target.DirectoryName ?? "", $".{Guid.NewGuid():N}.tmp");
     try
     {
-        File.WriteAllText(temp, text, file.Encoding);
+        // The temp file is created with the file's own mode, so a private file (an SSH key, a .env) is
+        // never readable by other users while it is written, nor if the app dies before the swap.
+        FileStream output;
+        try { output = new FileStream(temp, CreateOptions(target.Exists ? target : null)); }
+        catch (Exception ex) when (unix && target.Exists && ex is UnauthorizedAccessException or IOException)
+        {
+            return WriteInPlace(target, bytes);   // the folder is not writable, the file may be
+        }
+        using (output) output.Write(bytes);
+        if (unix && target.Exists && !SameOwnerSingleLink(target.FullName, temp))
+        {
+            File.Delete(temp);
+            return WriteInPlace(target, bytes);
+        }
         Step(target);   // last point where Cancel still leaves the file untouched
         // Replace needs the file to exist. On Windows it keeps the file's attributes and permissions.
         // Elsewhere it is a plain rename of the temp file, so the mode (the executable bit, say) is
         // copied over first.
-        if (target.Exists && !OperatingSystem.IsWindows()) File.SetUnixFileMode(temp, target.UnixFileMode);
+        if (target.Exists && unix) File.SetUnixFileMode(temp, target.UnixFileMode);
         if (target.Exists) File.Replace(temp, target.FullName, null);
         else File.Move(temp, target.FullName);
     }
@@ -430,6 +463,64 @@ string? VimCommand(string command)
     }
     target.Refresh();
     return (target.LastWriteTimeUtc, target.Length);
+}
+
+// Overwrites an existing file's contents without replacing the file, so its owner, group, mode, hard
+// links and ACLs stay as they were. Written over the old bytes and only then cut to length, so a failure
+// (a full disk) leaves no shorter file than needed. Runs on the worker; Cancel no longer applies.
+(DateTime Stamp, long Length) WriteInPlace(FileInfo target, byte[] bytes)
+{
+    Step(target);   // last point where Cancel still leaves the file untouched
+    using (var output = new FileStream(target.FullName, FileMode.Open, FileAccess.Write, FileShare.None, 1))
+    {
+        output.Write(bytes);
+        output.SetLength(bytes.Length);
+        output.Flush(flushToDisk: true);
+    }
+    target.Refresh();
+    return (target.LastWriteTimeUtc, target.Length);
+}
+
+// Outside Windows: true when `file` and `temp` have the same owner and group and `file` has one hard
+// link only, so renaming `temp` over `file` changes nothing but the contents. .NET has no call for the
+// owner or the link count, so the system's stat tool reports them (GNU and BusyBox: -c, BSD and macOS:
+// -f). When stat cannot tell, the answer is true and the save stays a rename, as before.
+bool SameOwnerSingleLink(string file, string temp)
+{
+    var start = new System.Diagnostics.ProcessStartInfo("stat")
+        { RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true };
+    foreach (string a in OperatingSystem.IsMacOS() || OperatingSystem.IsFreeBSD()
+                 ? new[] { "-L", "-f", "%u %g %l" } : new[] { "-L", "-c", "%u %g %h" })
+        start.ArgumentList.Add(a);
+    start.ArgumentList.Add("--");
+    start.ArgumentList.Add(file);
+    start.ArgumentList.Add(temp);
+
+    System.Diagnostics.Process? process;
+    try { process = System.Diagnostics.Process.Start(start); }
+    catch (System.ComponentModel.Win32Exception) { return true; }   // no stat
+    if (process == null) return true;
+    using (process)
+    {
+        process.StandardInput.Close();
+        var output = process.StandardOutput.ReadToEndAsync();
+        var errors = process.StandardError.ReadToEndAsync();
+        // As in Trash: a hung mount must not hang the worker, and Cancel kills the tool.
+        while (!process.WaitForExit(100))
+        {
+            if (!cancelled.IsCancellationRequested) continue;
+            try { process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
+            throw new OperationCanceledException(cancelled);
+        }
+        process.WaitForExit();
+        errors.Wait();
+        var lines = output.Result.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        if (process.ExitCode != 0 || lines.Length != 2) return true;
+        var f = lines[0].Split(' ');
+        var t = lines[1].Split(' ');
+        if (f.Length != 3 || t.Length != 3) return true;
+        return f[0] == t[0] && f[1] == t[1] && f[2] == "1";
+    }
 }
 
 // Moves one entry to the Recycle Bin. The shell handles directory links without traversing targets.
@@ -593,16 +684,17 @@ bool Transfer(FileSystemInfo src, string dst, bool move, List<string>? parents =
     {
         if (Directory.Exists(dst)) throw new IOException($"{dst} is a folder, not a file.");
         if (!ConfirmOverwrite(file, new FileInfo(dst))) return false;
-        // Windows: the system's own copy, which can be cancelled in the middle of a large file (it
-        // then removes the unfinished destination). Elsewhere a move on one drive is a rename; any
-        // other transfer is copied in chunks (CopyInChunks), so Cancel works inside a large file too.
-        if (OperatingSystem.IsWindows())
-            Native.CopyOrMove(file.FullName, dst, move, () => cancelled.IsCancellationRequested);
-        else if (move && string.Equals(Volume(file.FullName), Volume(dst), pathComparison))
+        // A move on one drive is a rename, which is never cut short (on Windows the system is asked
+        // for a pure rename and says when the drives differ). Any other transfer goes through
+        // CopyThroughTemp, so a cancelled or failed copy leaves an existing `dst` as it was.
+        bool renamed = move && (OperatingSystem.IsWindows()
+            ? Native.Rename(file.FullName, dst)
+            : string.Equals(Volume(file.FullName), Volume(dst), pathComparison));
+        if (renamed && !OperatingSystem.IsWindows())
             File.Move(file.FullName, dst, overwrite: true);
-        else
+        if (!renamed)
         {
-            CopyInChunks(file, dst);
+            CopyThroughTemp(file, dst);
             if (move) file.Delete();
         }
         return true;
@@ -619,8 +711,9 @@ bool Transfer(FileSystemInfo src, string dst, bool move, List<string>? parents =
         string folder = RealPath(System.IO.Path.GetDirectoryName(path) ?? path);
         return OperatingSystem.IsWindows()
             ? System.IO.Path.GetPathRoot(folder) ?? ""
-            : DriveInfo.GetDrives().Select(d => d.Name).Where(mount => Inside(folder, mount))
-                .OrderByDescending(mount => mount.Length).FirstOrDefault() ?? "/";
+            : (mounts ??= DriveInfo.GetDrives().Select(d => d.Name)
+                    .OrderByDescending(mount => mount.Length).ToArray())
+                .FirstOrDefault(mount => Inside(folder, mount)) ?? "/";
     }
     // Fast path: nothing to merge with and no drive to cross, so the folder moves as one piece.
     // (A rename cannot cross drives; the entry-by-entry move below can.) On Windows the roots as
@@ -647,28 +740,54 @@ bool Transfer(FileSystemInfo src, string dst, bool move, List<string>? parents =
     if (link && (Inside(dst, real) || Holds(real, dst) || parents.Any(p => Inside(p, real))))
         throw new IOException($"{dir.FullName}: this link leads back into what is being copied.");
 
-    Directory.CreateDirectory(dst);
+    // Linux/macOS: a new folder gets the source's mode, so a private folder (like a 700 ~/.ssh) is not
+    // copied as a world-listable 755 one. It is created with that mode plus full owner access, so it is
+    // never more open than the source while it fills and a read-only source (555) can still be filled;
+    // the exact mode is set once everything is inside. A folder that already exists (a merge) keeps its own.
+    UnixFileMode? mode = null;
+    if (OperatingSystem.IsWindows()) Directory.CreateDirectory(dst);
+    else if (!Directory.Exists(dst))
+    {
+        mode = new DirectoryInfo(real).UnixFileMode;   // a link's own mode says nothing; its target's does
+        Directory.CreateDirectory(dst, mode.Value | UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+    }
     bool moveContents = move && !link;
     bool complete = true;
     parents.Add(real);
     foreach (var entry in dir.GetFileSystemInfos())
         complete &= Transfer(entry, System.IO.Path.Combine(dst, entry.Name), moveContents, parents);
     parents.RemoveAt(parents.Count - 1);
+    if (mode != null && !OperatingSystem.IsWindows()) File.SetUnixFileMode(dst, mode.Value);
     if (move && complete) dir.Delete();   // not recursive: it goes only once everything inside has gone
     return complete;
 }
 
-// Linux/macOS: copies a file in chunks, calling Step between them so Cancel works inside a large file.
-// It is written to a temp file beside `dst` and renamed over it at the end, so a cancelled or failed
-// copy leaves an existing `dst` as it was. The mode and the modified time are copied, like File.Copy.
-void CopyInChunks(FileInfo file, string dst)
+// Options for a new temp file that only this app writes. Outside Windows it is created with the mode of
+// `modeOf` (when given) from the start, so its contents are never more widely readable than the
+// original's; the umask may still clear bits, so callers set the exact mode before the rename.
+FileStreamOptions CreateOptions(FileInfo? modeOf)
+{
+    var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None, BufferSize = 1 };
+    if (modeOf != null && !OperatingSystem.IsWindows()) options.UnixCreateMode = modeOf.UnixFileMode;
+    return options;
+}
+
+// Copies a file so that Cancel works inside a large file too. It is written to a temp file beside
+// `dst` and renamed over it at the end, so a cancelled or failed copy (disk full, a dropped network)
+// leaves an existing `dst` as it was, on every platform. Windows: the system's own copy (Native.Copy),
+// which checks Cancel after every chunk. Elsewhere: in chunks, calling Step between them. The mode
+// and the modified time are copied, like File.Copy.
+void CopyThroughTemp(FileInfo file, string dst)
 {
     string temp = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(dst) ?? "", $".{Guid.NewGuid():N}.tmp");
     try
     {
-        using (var input = new FileStream(file.FullName, FileMode.Open, FileAccess.Read, FileShare.Read, 1, FileOptions.SequentialScan))
-        using (var output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1))
+        if (OperatingSystem.IsWindows())
+            Native.Copy(file.FullName, temp, () => cancelled.IsCancellationRequested);
+        else
         {
+            using var input = new FileStream(file.FullName, FileMode.Open, FileAccess.Read, FileShare.Read, 1, FileOptions.SequentialScan);
+            using var output = new FileStream(temp, CreateOptions(file));
             var buffer = new byte[1 << 20];
             int read;
             while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
@@ -744,6 +863,17 @@ static string PathIn(string dir, string name)
     // Windows drops a trailing dot or space without a word, so "notes." would become "notes".
     if (OperatingSystem.IsWindows() && (name.EndsWith('.') || name.EndsWith(' ')))
         throw new IOException($"\"{name}\": a name cannot end in a dot or a space on Windows.");
+    // A device name (CON, NUL, COM1...) opens the device instead of a file, with or without an
+    // extension ("nul.txt" too, before Windows 11). The part before the first dot is compared, with
+    // trailing spaces dropped as Windows does; COM and LPT also take the superscript digits ¹ ² ³.
+    if (OperatingSystem.IsWindows())
+    {
+        string stem = name.Split('.')[0].TrimEnd(' ').ToUpperInvariant();
+        bool device = stem is "CON" or "PRN" or "AUX" or "NUL" or "CONIN$" or "CONOUT$"
+            || (stem.Length == 4 && (stem.StartsWith("COM") || stem.StartsWith("LPT")) && "0123456789¹²³".Contains(stem[3]));
+        if (device)
+            throw new IOException($"\"{name}\": {stem} is a device name on Windows and cannot be used.");
+    }
     return System.IO.Path.Combine(dir, name);
 }
 
@@ -754,7 +884,10 @@ void NewFile()
     var passive = Passive();
     if (AskName("New text file", "", "Create") is { } name)
     {
-        if (System.IO.Path.GetExtension(name) == "") name += ".txt";
+        // Trailing dots are dropped first, so "notes." gives "notes.txt", not "notes..txt".
+        // A name of dots only ("." or "..") is left for PathIn to refuse.
+        if (System.IO.Path.GetExtension(name) == "" && name.TrimEnd('.') is { Length: > 0 } stem)
+            name = stem + ".txt";
         try
         {
             string path = PathIn(active.Dir, name);
@@ -1224,12 +1357,6 @@ class Panel : FrameView
             ReadOnly = true,
             WordWrap = false,
         };
-        // Outside Windows, ask for a steady block cursor. The default visibility makes the curses
-        // driver send DECSCUSR 0 ("terminal's default shape"), and some terminals (COSMIC terminal)
-        // then show no cursor at all. Windows keeps its console default.
-        //
-        // Commented out, due to this "fix" is a primary cause of the issue in COSMIC terminal
-        //if (!OperatingSystem.IsWindows()) editMode.DesiredCursorVisibility = CursorVisibility.BoxFix;
         if (vimCommand != null) editMode.Vim = new Vim(editMode, editMode.RawKey, vimCommand, ShowVimStatus);
         list.Visible = false;
         hiddenPanel = other;
@@ -1675,33 +1802,54 @@ class Panel : FrameView
 
     // Linux and macOS: shell-executing a file with the executable bit runs it, attached to this very
     // terminal, so its output would draw over the panels and it would read the keyboard along with the
-    // app. The desktop's opener (xdg-open, or open on macOS) is run instead, with every stream
-    // redirected, so a script is handed to its application rather than run. The opener's complaint is
-    // shown when it fails. It is waited for in the background: the opener may stay until the
-    // application it started exits.
+    // app. The desktop's opener (xdg-open, or open on macOS) is run instead, away from the terminal, so
+    // a script is handed to its application rather than run.
+    // The opener is started through /bin/sh, which points its stdin and stdout at /dev/null and its
+    // stderr at a temp file before exec'ing it. The application the opener starts inherits those, not
+    // pipes held by 2Panels: an inherited pipe would kill it with SIGPIPE on its next console write
+    // once 2Panels has quit (GTK and Electron apps often write). The file and the path are passed as
+    // arguments, never spliced into the script. The opener's complaint (the temp file) is shown when it
+    // fails. It is waited for in the background: the opener may stay until the application it started
+    // exits.
     static void OpenOutside(FileInfo f)
     {
         string tool = OperatingSystem.IsMacOS() ? "open" : "xdg-open";
-        var start = new System.Diagnostics.ProcessStartInfo(tool)
+        string errors = Path.GetTempFileName();
+        var start = new System.Diagnostics.ProcessStartInfo("/bin/sh")
             { RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true };
+        // $0 = tool, $1 = file, $2 = error file. The sh's own pipes are replaced before the exec.
+        start.ArgumentList.Add("-c");
+        start.ArgumentList.Add("exec 2>\"$2\" </dev/null >/dev/null; exec \"$0\" \"$1\"");
+        start.ArgumentList.Add(tool);
         start.ArgumentList.Add(f.FullName);
+        start.ArgumentList.Add(errors);
         System.Diagnostics.Process? process;
         try { process = System.Diagnostics.Process.Start(start); }
         catch (System.ComponentModel.Win32Exception) { process = null; }
         if (process == null)
-            throw new PlatformNotSupportedException($"Cannot open files: {tool} was not found.");
+        {
+            try { File.Delete(errors); } catch (Exception) { }
+            throw new PlatformNotSupportedException("Cannot open files: /bin/sh could not be started.");
+        }
         process.StandardInput.Close();
         Task.Run(() =>
         {
             using (process)
             {
-                var output = process.StandardOutput.ReadToEndAsync();   // drained, so a full pipe cannot block the tool
-                string complaint = process.StandardError.ReadToEnd().Trim();
-                output.Wait();
-                process.WaitForExit();
-                if (process.ExitCode == 0) return;
-                string message = complaint == "" ? $"{f.Name}: {tool} failed with exit code {process.ExitCode}."
-                                                 : $"{f.Name}: {complaint}";
+                string complaint = "";
+                try
+                {
+                    // The pipes close at the first exec; drained so the reads end.
+                    process.StandardOutput.ReadToEnd();
+                    process.StandardError.ReadToEnd();
+                    process.WaitForExit();
+                    if (process.ExitCode == 0) return;
+                    try { complaint = File.ReadAllText(errors).Trim(); } catch (Exception) { }
+                }
+                finally { try { File.Delete(errors); } catch (Exception) { } }
+                string message = process.ExitCode == 127 ? $"Cannot open files: {tool} was not found."
+                               : complaint == ""         ? $"{f.Name}: {tool} failed with exit code {process.ExitCode}."
+                                                         : $"{f.Name}: {complaint}";
                 Application.MainLoop?.Invoke(() => MessageBox.ErrorQuery("Error", message, "OK"));
             }
         });
@@ -2237,26 +2385,41 @@ static class Native
 
     [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
     [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
-    static extern bool MoveFileWithProgressW(string from, string to, Progress progress, IntPtr data, uint flags);
+    static extern bool MoveFileExW(string from, string to, uint flags);
 
-    // Copies or moves one file, replacing `to`: the calls File.Copy and File.Move make, but with a
-    // progress routine, so the work can stop inside a large file. The system calls `stop` after every
-    // chunk, on this thread; when it says true the unfinished destination is removed and
-    // OperationCanceledException is thrown. A move within one volume is a rename and is never cut short.
-    public static void CopyOrMove(string from, string to, bool move, Func<bool> stop)
+    static IOException Error(string from, int error) =>
+        new($"{System.IO.Path.GetFileName(from)}: {new System.ComponentModel.Win32Exception(error).Message}",
+            unchecked((int)0x80070000 | error));
+
+    // Copies one file to `to`, which must not exist yet (CopyThroughTemp passes a new temp file and
+    // renames it over the real destination itself, so an existing file is never what gets cut short).
+    // The call File.Copy makes, but with a progress routine: the system calls `stop` after every
+    // chunk, on this thread; when it says true the unfinished copy is removed and
+    // OperationCanceledException is thrown.
+    public static void Copy(string from, string to, Func<bool> stop)
     {
-        const uint Continue = 0, Cancel = 1, ReplaceExisting = 1, CopyAllowed = 2;
+        const uint Continue = 0, Cancel = 1, FailIfExists = 1;
         const int Aborted = 1235;   // ERROR_REQUEST_ABORTED
         Progress progress = (_, _, _, _, _, _, _, _, _) => stop() ? Cancel : Continue;
-        bool ok = move
-            ? MoveFileWithProgressW(Long(from), Long(to), progress, IntPtr.Zero, ReplaceExisting | CopyAllowed)
-            : CopyFileExW(Long(from), Long(to), progress, IntPtr.Zero, IntPtr.Zero, 0);
+        bool ok = CopyFileExW(Long(from), Long(to), progress, IntPtr.Zero, IntPtr.Zero, FailIfExists);
         int error = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
         GC.KeepAlive(progress);   // the system holds the routine until the call returns
         if (ok) return;
         if (error == Aborted) throw new OperationCanceledException();
-        throw new IOException($"{System.IO.Path.GetFileName(from)}: {new System.ComponentModel.Win32Exception(error).Message}",
-                              unchecked((int)0x80070000 | error));
+        throw Error(from, error);
+    }
+
+    // Renames a file to `to`, replacing it, without ever copying (no MOVEFILE_COPY_ALLOWED, which
+    // File.Move adds): the old `to` is either replaced whole or left as it was. False when the two
+    // are on different volumes, so the caller copies instead.
+    public static bool Rename(string from, string to)
+    {
+        const uint ReplaceExisting = 1;
+        const int NotSameDevice = 17;   // ERROR_NOT_SAME_DEVICE
+        if (MoveFileExW(Long(from), Long(to), ReplaceExisting)) return true;
+        int error = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+        if (error == NotSameDevice) return false;
+        throw Error(from, error);
     }
 }
 
