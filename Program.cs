@@ -26,6 +26,7 @@ Panel left, right;
 try
 {
     CursesKeys.Fix();   // Ctrl/Alt + arrows on Linux and macOS; see the class
+    ButtonKeys.Install();   // Y/N in a question work whichever button has the focus; see the class
     keys = KeyMap.Load(keyProblems);
     vimMode = EditorSettings.Load(keyProblems).Vim;
     top = Application.Top;
@@ -2342,6 +2343,44 @@ static class CursesKeys
     {
         for (int i = 0; i < codes.Length; i++)
             if (codes[i] != 0) define(string.Format(format, i + 3), codes[i]);
+    }
+}
+
+// Terminal.Gui v1 lets a plain letter press a button only while that button has the focus (Alt+letter
+// works on any), so in "Quit 2Panels?" Y did nothing until the cursor was moved to Yes. When the top
+// window is a dialog made only of buttons and text (every MessageBox), a plain letter presses the
+// enabled button whose hotkey it is, wherever the focus is. A dialog with anything else that takes
+// the focus (a text field, a list) is left alone, so letters typed there stay text.
+static class ButtonKeys
+{
+    public static void Install() => Application.RootKeyEvent += e =>
+    {
+        if ((e.Key & (Key.CtrlMask | Key.AltMask)) != 0 || Application.Current is not Dialog dialog) return false;
+        uint ch = (uint)(e.Key & Key.CharMask);
+        if (ch > char.MaxValue || !char.IsLetterOrDigit((char)ch)) return false;
+        var buttons = new List<Button>();
+        if (!OnlyButtons(dialog, buttons)) return false;
+        char upper = char.ToUpperInvariant((char)ch);
+        foreach (var button in buttons)
+            if (button.Enabled && button.Visible
+                && char.ToUpperInvariant((char)(uint)(button.HotKey & Key.CharMask)) == upper && button.HotKey != Key.Null)
+            {
+                button.OnClicked();
+                return true;
+            }
+        return false;
+    };
+
+    // Collects the buttons; false when a view other than a button can take the focus.
+    static bool OnlyButtons(View view, List<Button> buttons)
+    {
+        foreach (var sub in view.Subviews)
+        {
+            if (sub is Button button) buttons.Add(button);
+            else if (sub.Subviews.Count > 0) { if (!OnlyButtons(sub, buttons)) return false; }
+            else if (sub.CanFocus) return false;
+        }
+        return true;
     }
 }
 

@@ -32,6 +32,7 @@ A Far/Norton-Commander-style two-panel console file manager. One C# project (`ne
 - Keep the order of the status bar: plain keys first (they fit in 80 columns), then Shift/Alt commands (fit in about 120), then Ctrl shortcuts. A narrow terminal clips the bar on the right.
 - Capture `Active()` and `Passive()` before opening a dialog. They are derived from `right.HasFocus`, and a modal dialog takes the focus. Call `active.SetFocus()` when the command ends.
 - A hand-built `Dialog` adds its main view before its buttons, so that view gets the focus.
+- In a dialog made only of buttons and text (every `MessageBox`), a plain letter presses the button with that hotkey wherever the focus is (`ButtonKeys`, a `RootKeyEvent` hook; v1 does it only for the focused button). A dialog with a text field or list is left out, so typing there stays text.
 
 ## Panel rules
 
